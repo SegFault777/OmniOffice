@@ -68,6 +68,7 @@ pub fn read(d: &[u8]) -> Result<Doc, String> {
     let (mut in_t, mut in_rpr, mut in_ppr, mut skip, mut pf) = (false, false, false, 0usize, (false, false, false));
     let (mut tbl, mut row, mut cell) = (0usize, Vec::<Vec<Run>>::new(), Vec::<Run>::new());
     let (mut num_id, mut num_lvl, mut counters) = (String::new(), 0u32, HashMap::<(String, u32), u32>::new());
+    let (mut cur_link, mut page, mut hdr_rid, mut ftr_rid) = (None::<String>, Page::A4, None::<String>, None::<String>);
     for ev in xml::parse(&String::from_utf8_lossy(&x)) {
         if skip > 0 { match &ev { Ev::Start(n, _) if n == "Fallback" => skip += 1, Ev::End(n) if n == "Fallback" => skip -= 1, _ => {} } continue; }
         match ev {
@@ -75,13 +76,20 @@ pub fn read(d: &[u8]) -> Result<Doc, String> {
                 "Fallback" => skip = 1,
                 "p" => { stack.push(Para::default()); pf = (false, false, false); num_id.clear(); num_lvl = 0; }
                 "pPr" => in_ppr = true, "rPr" => in_rpr = true, "t" => in_t = true,
-                "r" => { r = Run { bold: pf.0, italic: pf.1, underline: pf.2, ..Default::default() }; hidden = false; }
+                "hyperlink" => cur_link = attr(&a, "id").and_then(|id| rels.get(id).cloned()).filter(|u| !u.is_empty()),
+                "r" => { r = Run { bold: pf.0, italic: pf.1, underline: pf.2, link: cur_link.clone(), ..Default::default() }; hidden = false; }
+                "pgSz" => { let tw = |k: &str| attr(&a, k).and_then(|v| v.parse::<f64>().ok()).map(|v| (v * 25.4 / 1440.).round() as u16).filter(|v| *v > 0); if let (Some(w), Some(h)) = (tw("w"), tw("h")) { page.w_mm = w; page.h_mm = h; } }
+                "pgMar" => if let Some(m) = attr(&a, "top").and_then(|v| v.parse::<f64>().ok()) { page.margin_mm = (m.abs() * 25.4 / 1440.).round() as u16; },
+                "headerReference" if hdr_rid.is_none() && attr(&a, "type").map_or(true, |t| t == "default") => hdr_rid = attr(&a, "id").map(String::from),
+                "footerReference" if ftr_rid.is_none() && attr(&a, "type").map_or(true, |t| t == "default") => ftr_rid = attr(&a, "id").map(String::from),
+                "spacing" if in_rpr => if let Some(v) = attr(&a, "val").and_then(|v| v.parse::<i32>().ok()) { r.spacing = Some((v / 10).clamp(-10, 40) as i8).filter(|x| *x != 0); },
+                "spacing" if in_ppr => if let (Some(l), true) = (attr(&a, "line").and_then(|v| v.parse::<u32>().ok()), attr(&a, "lineRule").map_or(true, |r| r == "auto")) { if let Some(p) = stack.last_mut() { p.spacing = Some((l * 100 / 240).clamp(50, 500) as u16); } },
                 "pStyle" => if let Some(p) = stack.last_mut() {
                     let id = attr(&a, "val").unwrap_or(""); p.style = para_style(&styles, id);
                     for s in chain(&styles, id) { if let Some(j) = s.jc { p.align = j; break; } }
                     pf = if p.style == Style::Normal { chain(&styles, id).iter().fold((false, false, false), |f, s| (f.0 | s.b, f.1 | s.i, f.2 | s.u)) } else { (false, false, false) };
                 },
-                "rStyle" if in_rpr => for s in chain(&styles, attr(&a, "val").unwrap_or("")) { r.bold |= s.b; r.italic |= s.i; r.underline |= s.u; },
+                "rStyle" if in_rpr && cur_link.is_none() => for s in chain(&styles, attr(&a, "val").unwrap_or("")) { r.bold |= s.b; r.italic |= s.i; r.underline |= s.u; },
                 "jc" if in_ppr => if let Some(p) = stack.last_mut() { p.align = align(attr(&a, "val")); },
                 "ilvl" if in_ppr => num_lvl = attr(&a, "val").and_then(|v| v.parse().ok()).unwrap_or(0),
                 "numId" if in_ppr => num_id = attr(&a, "val").unwrap_or("").into(),
@@ -119,22 +127,54 @@ pub fn read(d: &[u8]) -> Result<Doc, String> {
                 },
                 "tc" if tbl == 1 => row.push(std::mem::take(&mut cell)),
                 "tr" if tbl == 1 => { let mut p = Para { table: true, ..Default::default() }; for (i, c) in row.drain(..).enumerate() { if i > 0 { p.runs.push(Run::plain("\t")); } p.runs.extend(c); } p.normalize(); out.push(p); }
-                "tbl" => tbl = tbl.saturating_sub(1),
+                "tbl" => tbl = tbl.saturating_sub(1), "hyperlink" => cur_link = None,
                 _ => {} },
             Ev::Text(t) => if in_t && !hidden { if let Some(p) = stack.last_mut() { p.runs.push(Run { text: t, ..r.clone() }); } },
         }
     }
     if out.is_empty() { out.push(Para::default()); }
-    Ok(Doc { paras: out })
+    // Headers/footers: the default header/footer of the (last) section; PAGE fields become {page}.
+    let part = |rid: Option<String>| rid.and_then(|id| rels.get(&id).cloned()).and_then(|t| zipio::read(d, &format!("word/{t}")).ok().flatten()).map(|b| part_text(&String::from_utf8_lossy(&b))).unwrap_or_default();
+    Ok(Doc { paras: out, header: part(hdr_rid), footer: part(ftr_rid), page })
+}
+/// Text of a header/footer part, one line; PAGE fields (simple or complex) are written as "{page}".
+fn part_text(x: &str) -> String {
+    let (mut out, mut in_t, mut in_instr, mut result, mut simple, mut paras) = (String::new(), false, false, false, false, 0);
+    for ev in xml::parse(x) { match ev {
+        Ev::Start(n, a) => match n.as_str() {
+            "p" => { if paras > 0 && !out.is_empty() && !out.ends_with(' ') { out.push(' '); } paras += 1; }
+            "t" => in_t = true, "instrText" => in_instr = true,
+            "fldSimple" => if attr(&a, "instr").map_or(false, |i| i.to_uppercase().contains("PAGE")) { out.push_str("{page}"); simple = true; },
+            "fldChar" => match attr(&a, "fldCharType") { Some("separate") => result = true, Some("end") => result = false, _ => {} },
+            _ => {} },
+        Ev::End(n) => match n.as_str() { "t" => in_t = false, "instrText" => in_instr = false, "fldSimple" => simple = false, _ => {} },
+        Ev::Text(t) => { if in_instr { if t.to_uppercase().contains("PAGE") { out.push_str("{page}"); } } else if in_t && !result && !simple { out.push_str(&t); } }
+    } }
+    out.trim().to_string()
+}
+/// Runs as XML; consecutive runs with the same link are wrapped in one w:hyperlink (targets collected in `links`).
+fn runs_xml(runs: &[Run], links: &mut Vec<String>) -> String {
+    let mut o = String::new(); let mut i = 0;
+    while i < runs.len() {
+        match &runs[i].link {
+            None => { o.push_str(&run_xml(&runs[i])); i += 1; }
+            Some(u) => {
+                let j = (i..runs.len()).take_while(|k| runs[*k].link.as_ref() == Some(u)).last().unwrap() + 1;
+                let n = match links.iter().position(|l| l == u) { Some(p) => p + 1, None => { links.push(u.clone()); links.len() } };
+                o.push_str(&format!("<w:hyperlink r:id=\"rIdLnk{n}\" w:history=\"1\">")); for r in &runs[i..j] { o.push_str(&run_xml(r)); } o.push_str("</w:hyperlink>"); i = j;
+            }
+        }
+    }
+    o
 }
 fn run_xml(r: &Run) -> String {
-    format!("<w:r><w:rPr>{}{}{}{}{}{}</w:rPr><w:t xml:space=\"preserve\">{}</w:t></w:r>", if r.bold { "<w:b/>" } else { "" }, if r.italic { "<w:i/>" } else { "" }, if r.underline { "<w:u w:val=\"single\"/>" } else { "" },
-        if r.strike { "<w:strike/>" } else { "" }, r.color.map_or(String::new(), |c| format!("<w:color w:val=\"{c:06X}\"/>")), r.size.map_or(String::new(), |s| format!("<w:sz w:val=\"{}\"/><w:szCs w:val=\"{}\"/>", s as u32 * 2, s as u32 * 2)), esc(&r.text).replace('\t', "</w:t><w:tab/><w:t xml:space=\"preserve\">"))
+    format!("<w:r><w:rPr>{}{}{}{}{}{}{}</w:rPr><w:t xml:space=\"preserve\">{}</w:t></w:r>", if r.bold { "<w:b/>" } else { "" }, if r.italic { "<w:i/>" } else { "" }, if r.underline { "<w:u w:val=\"single\"/>" } else { "" },
+        if r.strike { "<w:strike/>" } else { "" }, r.color.map_or(String::new(), |c| format!("<w:color w:val=\"{c:06X}\"/>")), r.spacing.map_or(String::new(), |t| format!("<w:spacing w:val=\"{}\"/>", t as i32 * 10)), r.size.map_or(String::new(), |s| format!("<w:sz w:val=\"{}\"/><w:szCs w:val=\"{}\"/>", s as u32 * 2, s as u32 * 2)), esc(&r.text).replace('\t', "</w:t><w:tab/><w:t xml:space=\"preserve\">"))
 }
 pub fn write(d: &Doc) -> Vec<u8> {
     let w = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"";
     let wns = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"";
-    let (mut body, mut media, mut i) = (String::new(), Vec::<(String, Arc<Vec<u8>>)>::new(), 0usize);
+    let (mut body, mut media, mut i) = (String::new(), Vec::<(String, Arc<Vec<u8>>)>::new(), 0usize); let mut links = Vec::<String>::new();
     while i < d.paras.len() {
         let p = &d.paras[i];
         if p.table {
@@ -142,7 +182,7 @@ pub fn write(d: &Doc) -> Vec<u8> {
             let rows: Vec<Vec<Vec<Run>>> = d.paras[i..j].iter().map(|p| p.cells()).collect(); let n = rows.iter().map(|r| r.len()).max().unwrap_or(1); let cw = 9000 / n;
             let b = |s: &str| format!("<w:{s} w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"808080\"/>");
             body.push_str(&format!("<w:tbl><w:tblPr><w:tblW w:w=\"0\" w:type=\"auto\"/><w:tblBorders>{}{}{}{}{}{}</w:tblBorders></w:tblPr><w:tblGrid>{}</w:tblGrid>", b("top"), b("left"), b("bottom"), b("right"), b("insideH"), b("insideV"), format!("<w:gridCol w:w=\"{cw}\"/>").repeat(n)));
-            for row in &rows { body.push_str("<w:tr>"); for k in 0..n { body.push_str(&format!("<w:tc><w:tcPr><w:tcW w:w=\"{cw}\" w:type=\"dxa\"/></w:tcPr><w:p>{}</w:p></w:tc>", row.get(k).map_or(String::new(), |c| c.iter().map(run_xml).collect::<String>()))); } body.push_str("</w:tr>"); }
+            for row in &rows { body.push_str("<w:tr>"); for k in 0..n { body.push_str(&format!("<w:tc><w:tcPr><w:tcW w:w=\"{cw}\" w:type=\"dxa\"/></w:tcPr><w:p>{}</w:p></w:tc>", row.get(k).map_or(String::new(), |c| runs_xml(c, &mut links)))); } body.push_str("</w:tr>"); }
             body.push_str("</w:tbl>"); if j >= d.paras.len() { body.push_str("<w:p/>"); } i = j; continue;
         }
         if let Some(img) = &p.image {
@@ -154,24 +194,36 @@ pub fn write(d: &Doc) -> Vec<u8> {
         }
         body.push_str("<w:p><w:pPr>");
         body.push_str(match p.style { Style::Title => "<w:pStyle w:val=\"Title\"/>", Style::H1 => "<w:pStyle w:val=\"Heading1\"/>", Style::H2 => "<w:pStyle w:val=\"Heading2\"/>", Style::H3 => "<w:pStyle w:val=\"Heading3\"/>", Style::Quote => "<w:pStyle w:val=\"Quote\"/>", Style::Code => "<w:pStyle w:val=\"Code\"/>", _ => "" });
+        if let Some(s) = p.spacing { body.push_str(&format!("<w:spacing w:line=\"{}\" w:lineRule=\"auto\"/>", s as u32 * 240 / 100)); }
         body.push_str(match p.align { Align::Center => "<w:jc w:val=\"center\"/>", Align::Right => "<w:jc w:val=\"right\"/>", Align::Justify => "<w:jc w:val=\"both\"/>", _ => "" });
-        body.push_str("</w:pPr>"); for r in &p.runs { body.push_str(&run_xml(r)); } body.push_str("</w:p>"); i += 1;
+        body.push_str("</w:pPr>"); body.push_str(&runs_xml(&p.runs, &mut links)); body.push_str("</w:p>"); i += 1;
     }
     let sty = |id: &str, name: &str, ppr: &str, rpr: &str| format!("<w:style w:type=\"paragraph\" w:styleId=\"{id}\"><w:name w:val=\"{name}\"/><w:basedOn w:val=\"Normal\"/><w:qFormat/><w:pPr>{ppr}</w:pPr><w:rPr>{rpr}</w:rPr></w:style>");
-    let styles = format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:styles {wns}><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\" w:eastAsia=\"Malgun Gothic\" w:cs=\"Calibri\"/><w:sz w:val=\"22\"/><w:lang w:val=\"en-US\" w:eastAsia=\"ko-KR\"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after=\"120\" w:line=\"276\" w:lineRule=\"auto\"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/><w:qFormat/></w:style>{}{}{}{}{}{}</w:styles>",
+    let styles = format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:styles {wns}><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\" w:eastAsia=\"Malgun Gothic\" w:cs=\"Calibri\"/><w:sz w:val=\"22\"/><w:lang w:val=\"en-US\" w:eastAsia=\"ko-KR\"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after=\"120\" w:line=\"276\" w:lineRule=\"auto\"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/><w:qFormat/></w:style>{}{}{}{}{}{}<w:style w:type=\"character\" w:styleId=\"Hyperlink\"><w:name w:val=\"Hyperlink\"/><w:rPr><w:color w:val=\"0563C1\"/><w:u w:val=\"single\"/></w:rPr></w:style></w:styles>",
         sty("Title", "Title", "", "<w:b/><w:sz w:val=\"56\"/>"), sty("Heading1", "heading 1", "<w:keepNext/><w:outlineLvl w:val=\"0\"/>", "<w:b/><w:sz w:val=\"40\"/>"),
         sty("Heading2", "heading 2", "<w:keepNext/><w:outlineLvl w:val=\"1\"/>", "<w:b/><w:sz w:val=\"32\"/>"), sty("Heading3", "heading 3", "<w:keepNext/><w:outlineLvl w:val=\"2\"/>", "<w:b/><w:sz w:val=\"26\"/>"),
         sty("Quote", "Quote", "<w:ind w:left=\"720\"/>", "<w:i/>"), sty("Code", "Code", "", "<w:rFonts w:ascii=\"Consolas\" w:hAnsi=\"Consolas\"/>"));
-    let sect = "<w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/><w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\" w:header=\"708\" w:footer=\"708\" w:gutter=\"0\"/></w:sectPr>";
+    let tw = |mm: u16| (mm as f64 * 1440. / 25.4).round() as u32; let m = tw(d.page.margin_mm);
+    let (has_h, has_f) = (!d.header.is_empty(), !d.footer.is_empty());
+    let sect = format!("<w:sectPr>{}{}<w:pgSz w:w=\"{}\" w:h=\"{}\"{}/><w:pgMar w:top=\"{m}\" w:right=\"{m}\" w:bottom=\"{m}\" w:left=\"{m}\" w:header=\"708\" w:footer=\"708\" w:gutter=\"0\"/></w:sectPr>",
+        if has_h { "<w:headerReference w:type=\"default\" r:id=\"rIdHdr\"/>" } else { "" }, if has_f { "<w:footerReference w:type=\"default\" r:id=\"rIdFtr\"/>" } else { "" }, tw(d.page.w_mm), tw(d.page.h_mm), if d.page.is_landscape() { " w:orient=\"landscape\"" } else { "" });
     let mut rels = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>");
     for (k, (n, _)) in media.iter().enumerate() { rels.push_str(&format!("<Relationship Id=\"rIdImg{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"{n}\"/>", k + 1)); }
+    for (k, u) in links.iter().enumerate() { rels.push_str(&format!("<Relationship Id=\"rIdLnk{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"{}\" TargetMode=\"External\"/>", k + 1, esc(u))); }
+    if has_h { rels.push_str("<Relationship Id=\"rIdHdr\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/header\" Target=\"header1.xml\"/>"); }
+    if has_f { rels.push_str("<Relationship Id=\"rIdFtr\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer\" Target=\"footer1.xml\"/>"); }
     rels.push_str("</Relationships>");
+    // header/footer parts: one centred line; {page} becomes a PAGE field
+    let hf = |tag: &str, text: &str| { let mut b = String::new(); for (i, seg) in text.split("{page}").enumerate() { if i > 0 { b.push_str("<w:fldSimple w:instr=\" PAGE \"><w:r><w:t>1</w:t></w:r></w:fldSimple>"); } if !seg.is_empty() { b.push_str(&format!("<w:r><w:t xml:space=\"preserve\">{}</w:t></w:r>", esc(seg))); } }
+        format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:{tag} {wns}><w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr>{b}</w:p></w:{tag}>") };
+    let ct_extra = format!("{}{}", if has_h { "<Override PartName=\"/word/header1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml\"/>" } else { "" }, if has_f { "<Override PartName=\"/word/footer1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml\"/>" } else { "" });
     let mut z = zipio::Writer::new();
-    z.add("[Content_Types].xml", b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Default Extension=\"png\" ContentType=\"image/png\"/><Default Extension=\"jpeg\" ContentType=\"image/jpeg\"/><Default Extension=\"gif\" ContentType=\"image/gif\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/><Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/><Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/></Types>");
+    z.add("[Content_Types].xml", format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Default Extension=\"png\" ContentType=\"image/png\"/><Default Extension=\"jpeg\" ContentType=\"image/jpeg\"/><Default Extension=\"gif\" ContentType=\"image/gif\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/><Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/><Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/>{ct_extra}</Types>").as_bytes());
     z.add("_rels/.rels", b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/></Relationships>");
     z.add("docProps/core.xml", b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:creator>OmniDoc</dc:creator></cp:coreProperties>");
     z.add("word/_rels/document.xml.rels", rels.as_bytes()); z.add("word/styles.xml", styles.as_bytes());
     z.add("word/document.xml", format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:document {w}><w:body>{body}{sect}</w:body></w:document>").as_bytes());
+    if has_h { z.add("word/header1.xml", hf("hdr", &d.header).as_bytes()); } if has_f { z.add("word/footer1.xml", hf("ftr", &d.footer).as_bytes()); }
     for (n, data) in &media { z.add(&format!("word/{n}"), data); }
     z.finish()
 }

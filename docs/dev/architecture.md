@@ -15,3 +15,5 @@ Cores contain all logic and are unit-tested; UI crates only draw and forward inp
 OmniShow keeps undo history as deck snapshots; slideshow transitions are drawn from the previous and current slide.
 
 202647a: `Para` can be a table row (`table`, cells separated by tab characters) or a picture (`image`); `Run` has size/colour/strike. In the UI a table row is one Skia paragraph whose tabs are placeholders sized to equal columns, so text offsets stay identical to the model. `omnidoc_core::spell` is a pure word-list checker; `omnicel_core` owns formats/charts/fill/sort; `omni_common::image` sniffs PNG/JPEG/GIF sizes without decoding.
+
+202647b: `Run` has `link` and `spacing`, `Para` has `spacing`, `Doc` has `header`, `footer` and `page` (`Page`). `omni-shell::chrome` is the one title bar / quick access toolbar / ribbon context menu / command palette used by all three apps; each app only supplies its command list and text drawing function. `omnidoc-core::manuscript` lays text out on 20x10 manuscript paper.

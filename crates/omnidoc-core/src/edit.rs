@@ -15,7 +15,11 @@ pub struct Painter { pub run: Run, pub style: Style, pub align: Align }
 #[derive(Clone, Copy, Debug)]
 pub enum Case { Upper, Lower, Title, Sentence }
 #[derive(Debug, PartialEq, Eq)]
-pub struct Stats { pub words: usize, pub chars: usize, pub chars_no_spaces: usize, pub sentences: usize, pub paras: usize, pub pages: usize }
+pub struct Stats { pub words: usize, pub chars: usize, pub chars_no_spaces: usize, pub sentences: usize, pub paras: usize, pub pages: usize,
+    /// Size in bytes when counted the Korean way (EUC-KR style: ASCII 1 byte, every other character 2 bytes).
+    pub bytes_kr: usize,
+    /// Pages on 200-cell manuscript paper (20 x 10), at least 1.
+    pub manuscript_pages: usize }
 const AUTOCORRECT: &[(&str, &str)] = &[("(c)", "©"), ("(r)", "®"), ("(tm)", "™"), ("--", "–"), ("...", "…"), ("->", "→"), ("<-", "←"), ("1/2", "½"), ("1/4", "¼"), ("3/4", "¾"),
     ("teh", "the"), ("adn", "and"), ("taht", "that"), ("recieve", "receive"), ("dont", "don't"), ("cant", "can't"), ("i", "I")];
 
@@ -41,8 +45,9 @@ impl Editor {
     }
     pub fn fmt_at(&self, p: Pos) -> Run {
         let para = &self.doc.paras[p.0]; let (mut n, mut last) = (0, None);
-        for r in &para.runs { let l = r.text.chars().count(); if last.is_none() { last = Some(r); } if n + l >= p.1 && p.1 > 0 { return Run { text: String::new(), ..r.clone() }; } n += l; }
-        last.map(|r| Run { text: String::new(), ..r.clone() }).unwrap_or_default()
+        // Typing at the edges of a hyperlink does not extend it.
+        for r in &para.runs { let l = r.text.chars().count(); if last.is_none() { last = Some(r); } if n + l >= p.1 && p.1 > 0 { return Run { text: String::new(), link: if n + l > p.1 { r.link.clone() } else { None }, ..r.clone() }; } n += l; }
+        last.map(|r| Run { text: String::new(), link: None, ..r.clone() }).unwrap_or_default()
     }
     fn cut(&mut self, a: Pos, b: Pos) {
         let (h, _) = self.doc.paras[a.0].split(a.1); let (_, t) = self.doc.paras[b.0].split(b.1);
@@ -151,11 +156,11 @@ impl Editor {
     }
 
     // ---------- Word-style features ----------
-    pub fn copy_format(&self) -> Painter { let p = &self.doc.paras[self.cur.0]; Painter { run: self.fmt_at(self.cur), style: p.style, align: p.align } }
+    pub fn copy_format(&self) -> Painter { let p = &self.doc.paras[self.cur.0]; Painter { run: Run { link: None, ..self.fmt_at(self.cur) }, style: p.style, align: p.align } }
     /// Apply captured formatting to the selection (or just the paragraph when nothing is selected).
     pub fn paint_format(&mut self, pt: &Painter) {
         self.snap(false);
-        if let Some((a, b)) = self.range() { self.map_range(a, b, |r| { r.bold = pt.run.bold; r.italic = pt.run.italic; r.underline = pt.run.underline; r.strike = pt.run.strike; r.size = pt.run.size; r.color = pt.run.color; }); } else { self.pend = Some(pt.run.clone()); }
+        if let Some((a, b)) = self.range() { self.map_range(a, b, |r| { r.bold = pt.run.bold; r.italic = pt.run.italic; r.underline = pt.run.underline; r.strike = pt.run.strike; r.size = pt.run.size; r.color = pt.run.color; r.spacing = pt.run.spacing; }); } else { self.pend = Some(pt.run.clone()); }
         let (a, b) = self.para_span(); for p in &mut self.doc.paras[a..=b] { p.style = pt.style; p.align = pt.align; }
     }
     pub fn word_bounds(&self, p: Pos) -> (Pos, Pos) {
@@ -229,7 +234,8 @@ impl Editor {
     pub fn stats(&self) -> Stats {
         let t = self.doc.plain(); let chars = t.chars().filter(|c| *c != '\n').count();
         Stats { words: self.doc.words(), chars, chars_no_spaces: t.chars().filter(|c| !c.is_whitespace()).count(),
-            sentences: t.split(|c| matches!(c, '.' | '!' | '?')).filter(|x| !x.trim().is_empty()).count(), paras: self.doc.paras.len(), pages: chars / 2800 + 1 }
+            sentences: t.split(|c| matches!(c, '.' | '!' | '?')).filter(|x| !x.trim().is_empty()).count(), paras: self.doc.paras.len(), pages: chars / 2800 + 1,
+            bytes_kr: t.chars().filter(|c| *c != '\n').map(|c| if c.is_ascii() { 1 } else { 2 }).sum(), manuscript_pages: chars.div_ceil(200).max(1) }
     }
 
     // ---------- run formatting: size, colour ----------
@@ -330,5 +336,72 @@ impl Editor {
     pub fn outline(&self) -> Vec<(u8, usize, String)> {
         self.doc.paras.iter().enumerate().filter(|(_, p)| p.style.level() > 0 || p.style == Style::Title)
             .map(|(i, p)| (p.style.level().max(1), i, p.text())).collect()
+    }
+}
+
+impl Editor { pub fn can_undo(&self) -> bool { !self.undo.is_empty() } pub fn can_redo(&self) -> bool { !self.redo.is_empty() } }
+// ---------- build 202647b: links, TOC, clear formatting, spacing, page setup, table sum ----------
+fn parse_num(t: &str) -> Option<f64> { let c: String = t.chars().filter(|c| !c.is_whitespace() && *c != ',').collect(); if c.is_empty() { None } else { c.parse::<f64>().ok().filter(|v| v.is_finite()) } }
+fn show_num(v: f64) -> String { if v.fract() == 0.0 && v.abs() < 1e15 { format!("{}", v as i64) } else { let s = format!("{:.2}", v); s.trim_end_matches('0').trim_end_matches('.').to_string() } }
+impl Editor {
+    /// Hyperlink target of the character at `p`.
+    pub fn link_at(&self, p: Pos) -> Option<String> {
+        let para = self.doc.paras.get(p.0)?; let mut n = 0;
+        for r in &para.runs { let l = r.text.chars().count(); if p.1 >= n && p.1 < n + l { return r.link.clone(); } n += l; } None
+    }
+    /// Start/end offsets of the link run that contains offset `o` of paragraph `r`.
+    fn link_bounds(&self, r: usize, o: usize) -> Option<(usize, usize)> {
+        let mut n = 0; for run in &self.doc.paras.get(r)?.runs { let l = run.text.chars().count(); if run.link.is_some() && o >= n && o <= n + l && (o < n + l || l > 0) { return Some((n, n + l)); } n += l; } None
+    }
+    /// Make the selection a hyperlink; with no selection insert the address itself as a link. `None` removes the link at the cursor or in the selection.
+    pub fn set_link(&mut self, url: Option<String>) {
+        match (self.range(), url) {
+            (Some((a, b)), u) => { self.snap(false); self.map_range(a, b, |r| r.link = u.clone()); }
+            (None, Some(u)) => { self.snap(false); let mut r = self.fmt_at(self.cur); r.link = Some(u.clone()); self.pend = Some(r); self.ins_text(&u); self.pend = None; }
+            (None, None) => if let Some((s, e)) = self.link_bounds(self.cur.0, self.cur.1) { self.snap(false); let r = self.cur.0; self.map_range((r, s), (r, e), |x| x.link = None); }
+        }
+    }
+    /// Insert a numbered table of contents ("1", "1.1", ...) built from the headings, after the current paragraph. Returns the number of entries.
+    pub fn insert_toc(&mut self) -> usize {
+        let heads: Vec<(u8, String)> = self.doc.paras.iter().filter(|p| p.style.level() > 0).map(|p| (p.style.level(), p.text())).collect();
+        if heads.is_empty() { return 0; } self.snap(false);
+        let mut cnt = [0u32; 3]; let mut rows = vec![Para { runs: vec![Run { text: "Table of Contents".into(), bold: true, ..Default::default() }], ..Default::default() }];
+        for (l, t) in &heads {
+            let i = *l as usize - 1; for k in 0..i { if cnt[k] == 0 { cnt[k] = 1; } } cnt[i] += 1; for k in i + 1..3 { cnt[k] = 0; }
+            let num = cnt[..=i].iter().map(|n| n.to_string()).collect::<Vec<_>>().join(".");
+            rows.push(Para::plain(&format!("{}{} {}", "    ".repeat(i), num, t)));
+        }
+        let n = heads.len(); let at = self.cur.0; let replace = self.doc.paras[at].is_empty() && !self.doc.paras[at].table && self.doc.paras[at].image.is_none();
+        let first = if replace { at } else { at + 1 }; self.doc.paras.splice(first..first + replace as usize, rows);
+        let last = first + n + 1; if last >= self.doc.paras.len() { self.doc.paras.push(Para::default()); }
+        self.cur = (last, 0); self.anchor = None; self.pend = None; n
+    }
+    /// Remove direct character formatting (bold, size, colour, spacing, ...) and paragraph alignment/spacing from the selection, or from the current paragraph when nothing is selected. Styles and links stay.
+    pub fn clear_formatting(&mut self) {
+        self.snap(false); let (a, b) = self.para_span();
+        let (from, to) = self.range().unwrap_or(((a, 0), (b, self.doc.paras[b].len())));
+        self.map_range(from, to, |r| { let (t, l) = (std::mem::take(&mut r.text), r.link.take()); *r = Run { text: t, link: l, ..Default::default() }; });
+        for p in &mut self.doc.paras[a..=b] { if !p.table { p.align = Align::Left; } p.spacing = None; } self.pend = None;
+    }
+    /// Insert text without any formatting (Paste Unformatted): the text does not inherit the formatting at the cursor.
+    pub fn insert_plain(&mut self, s: &str) { self.pend = Some(Run::default()); self.insert(s); self.pend = None; }
+    /// Line spacing of the selected paragraphs in percent (None = default). Clamped to 50..=500.
+    pub fn set_line_spacing(&mut self, pct: Option<u16>) { self.snap(false); let (a, b) = self.para_span(); for p in &mut self.doc.paras[a..=b] { p.spacing = pct.map(|v| v.clamp(50, 500)); } }
+    /// Character spacing (jagan) of the selection or of the next typed text, in half points (clamped to -10..=40, 0 = normal).
+    pub fn set_char_spacing(&mut self, half_pt: i8) { let v = half_pt.clamp(-10, 40); self.with_run(|r| r.spacing = if v == 0 { None } else { Some(v) }); }
+    pub fn change_char_spacing(&mut self, delta: i8) { let cur = self.fmt_at(self.cur).spacing.unwrap_or(0); self.set_char_spacing(cur.saturating_add(delta)); }
+    pub fn set_page(&mut self, page: Page) { if page != self.doc.page { self.snap(false); self.doc.page = page; } }
+    pub fn set_header(&mut self, t: &str) { if t != self.doc.header { self.snap(false); self.doc.header = t.replace('\n', " "); } }
+    pub fn set_footer(&mut self, t: &str) { if t != self.doc.footer { self.snap(false); self.doc.footer = t.replace('\n', " "); } }
+    /// Append a row with the column sums to the table at the cursor. The label "Sum" goes into the first column when that column has no numbers. False when not in a table or nothing is numeric.
+    pub fn table_sum_row(&mut self) -> bool {
+        let Some((s, e)) = self.table_block(self.cur.0) else { return false };
+        let rows: Vec<Vec<String>> = (s..=e).map(|i| self.doc.paras[i].cells().iter().map(|c| c.iter().map(|r| r.text.as_str()).collect()).collect()).collect();
+        let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0); let mut sums: Vec<Option<f64>> = vec![None; cols];
+        for r in &rows { for (c, t) in r.iter().enumerate() { if let Some(v) = parse_num(t) { *sums[c].get_or_insert(0.0) += v; } } }
+        if sums.iter().all(|x| x.is_none()) { return false; } self.snap(false);
+        let cells: Vec<String> = sums.iter().enumerate().map(|(c, v)| match v { Some(v) => show_num(*v), None if c == 0 => "Sum".into(), None => String::new() }).collect();
+        self.doc.paras.insert(e + 1, Para { table: true, runs: vec![Run { text: cells.join("\t"), bold: true, ..Default::default() }], ..Default::default() });
+        self.cur = (e + 1, 0); self.anchor = None; true
     }
 }

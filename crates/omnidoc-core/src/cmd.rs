@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Command registry shared by the ribbon, keyboard shortcuts and the command palette.
 use crate::edit::{Case, Editor, Fmt};
-use crate::model::{Align, Style};
+use crate::model::{Align, Page, Style};
 pub struct Command { pub id: &'static str, pub title: &'static str, pub tab: &'static str, pub group: &'static str, pub keys: &'static str }
 const fn c(id: &'static str, title: &'static str, tab: &'static str, group: &'static str, keys: &'static str) -> Command { Command { id, title, tab, group, keys } }
 pub const COMMANDS: &[Command] = &[
@@ -32,6 +32,17 @@ pub const COMMANDS: &[Command] = &[
     c("view.dark", "Dark Mode", "View", "Show", "Ctrl+Shift+D"), c("view.zoomin", "Zoom In", "View", "Zoom", "Ctrl+="),
     c("view.zoomout", "Zoom Out", "View", "Zoom", "Ctrl+-"), c("view.ribbon", "Collapse Ribbon", "View", "Show", "Ctrl+F1"),
     c("palette.open", "Command Palette", "View", "Show", "Ctrl+Shift+P"),
+    // build 202647b
+    c("edit.pasteplain", "Paste Unformatted", "Home", "Clipboard", "Ctrl+Shift+V"), c("fmt.clear", "Clear Formatting", "Home", "Font", ""),
+    c("chars.wider", "Spacing +", "Home", "Font", ""), c("chars.tighter", "Spacing -", "Home", "Font", ""),
+    c("spacing.1", "Line 1.0", "Home", "Spacing", ""), c("spacing.15", "Line 1.5", "Home", "Spacing", ""), c("spacing.2", "Line 2.0", "Home", "Spacing", ""),
+    c("insert.symbol", "Symbols", "Insert", "Symbols", ""),
+    c("link.set", "Link", "Insert", "Links", "Ctrl+K"), c("link.remove", "Remove Link", "Insert", "Links", ""), c("toc.insert", "Table of Contents", "Insert", "Links", ""), c("table.sum", "Sum Row", "Insert", "Table Edit", ""),
+    c("page.a4", "A4", "Layout", "Paper", ""), c("page.a5", "A5", "Layout", "Paper", ""), c("page.b5", "B5", "Layout", "Paper", ""), c("page.letter", "Letter", "Layout", "Paper", ""), c("page.legal", "Legal", "Layout", "Paper", ""),
+    c("page.portrait", "Portrait", "Layout", "Orientation", ""), c("page.landscape", "Landscape", "Layout", "Orientation", ""),
+    c("page.margin.15", "Narrow", "Layout", "Margins", ""), c("page.margin.25", "Normal", "Layout", "Margins", ""), c("page.margin.35", "Wide", "Layout", "Margins", ""),
+    c("header.edit", "Edit Header", "Layout", "Header & Footer", ""), c("footer.edit", "Edit Footer", "Layout", "Header & Footer", ""),
+    c("view.manuscript", "Manuscript Paper", "View", "Show", ""),
 ];
 /// Fuzzy (subsequence) search over command titles, best match first.
 pub fn search(q: &str) -> Vec<&'static Command> {
@@ -61,10 +72,17 @@ pub fn exec(e: &mut Editor, id: &str) -> bool {
         "align.right" => e.set_align(Align::Right), "align.justify" => e.set_align(Align::Justify),
         "style.normal" => e.set_style(Style::Normal), "style.title" => e.set_style(Style::Title), "style.h1" => e.set_style(Style::H1),
         "style.h2" => e.set_style(Style::H2), "style.h3" => e.set_style(Style::H3), "style.quote" => e.set_style(Style::Quote), "style.code" => e.set_style(Style::Code),
-        _ => return false,
+        "fmt.clear" => e.clear_formatting(), "chars.wider" => e.change_char_spacing(2), "chars.tighter" => e.change_char_spacing(-2),
+        "spacing.1" => e.set_line_spacing(None), "spacing.15" => e.set_line_spacing(Some(150)), "spacing.2" => e.set_line_spacing(Some(200)),
+        "link.remove" => e.set_link(None), "toc.insert" => { e.insert_toc(); } "table.sum" => { e.table_sum_row(); }
+        "page.a4" => paper(e, Page::A4), "page.a5" => paper(e, Page::A5), "page.b5" => paper(e, Page::B5), "page.letter" => paper(e, Page::LETTER), "page.legal" => paper(e, Page::LEGAL),
+        "page.portrait" => { let p = e.doc.page.portrait(); e.set_page(p) } "page.landscape" => { let p = e.doc.page.landscape(); e.set_page(p) }
+        _ => if let Some(m) = id.strip_prefix("page.margin.").and_then(|m| m.parse::<u16>().ok()) { let p = Page { margin_mm: m, ..e.doc.page }; e.set_page(p) } else { return false },
     }
     true
 }
+/// Change the paper size but keep margins and orientation.
+fn paper(e: &mut Editor, base: Page) { let cur = e.doc.page; let p = Page { margin_mm: cur.margin_mm, ..base }; e.set_page(if cur.is_landscape() { p.landscape() } else { p }); }
 
 /// Right-click menu entries ("-" is a separator).
 pub fn context_menu(has_selection: bool) -> Vec<&'static str> {
@@ -86,6 +104,9 @@ pub fn icon(id: &str) -> &'static str {
         "edit.selectall" => "select_all", "font.bigger" => "font_up", "font.smaller" => "font_down", "fmt.strike" => "strike", "color.red" | "color.blue" | "color.green" | "color.auto" => "text_color",
         "list.bullet" => "list_bullet", "list.number" => "list_num", "indent.more" => "indent_more", "indent.less" => "indent_less", "table.2x2" | "table.3x3" | "table.4x4" => "table",
         "table.addrow" => "row_add", "table.delrow" => "row_del", "table.addcol" => "col_add", "table.delcol" => "col_del", "image.insert" => "image", "spell.toggle" => "spell", "view.outline" => "nav_pane", "view.focus" => "focus", "view.dark" => "dark",
+        "edit.pasteplain" => "paste_plain", "fmt.clear" => "clear_fmt", "chars.wider" | "chars.tighter" => "tracking", "spacing.1" | "spacing.15" | "spacing.2" => "line_spacing",
+        "link.set" | "link.remove" => "link", "insert.symbol" => "symbols", "toc.insert" => "toc", "table.sum" => "sigma", "page.a4" | "page.a5" | "page.b5" | "page.letter" | "page.legal" => "paper", "page.portrait" | "page.landscape" => "rotate",
+        "page.margin.15" | "page.margin.25" | "page.margin.35" => "margins", "header.edit" => "header", "footer.edit" => "footer", "view.manuscript" => "manuscript",
         "view.zoomin" => "zoom_in", "view.zoomout" => "zoom_out", "view.ribbon" => "collapse", "palette.open" => "search",
         _ => "",
     }

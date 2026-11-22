@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Window shell shared by OmniCel, OmniShow and the launcher: winit window, CPU Skia surface, softbuffer present.
 mod icons;
+pub mod chrome;
 pub mod ribbon;
 mod icons_data;
 pub use icons::{has_icon, icon};
@@ -98,3 +99,9 @@ pub fn draw_image(c: &Canvas, data: &Arc<Vec<u8>>, r: Rect) {
 }
 /// Filled pie slice (angles in degrees, 0 = 3 o'clock, clockwise).
 pub fn arc(c: &Canvas, oval: Rect, start: f32, sweep: f32, color: u32) { let mut p = Paint::default(); p.set_anti_alias(true); p.set_color(col(color)); c.draw_arc(oval, start, sweep, true, &p); }
+/// Fills a closed polygon given by `pts` (used for triangles, arrows, stars).
+pub fn polygon(c: &Canvas, pts: &[(f32, f32)], color: u32) {
+    if pts.len() < 3 { return; }
+    let mut path = skia_safe::Path::new(); path.move_to(pts[0]); for p in &pts[1..] { path.line_to(*p); } path.close();
+    let mut p = Paint::default(); p.set_anti_alias(true); p.set_color(col(color)); c.draw_path(&path, &p);
+}

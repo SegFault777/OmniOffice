@@ -3,6 +3,7 @@
 //! OMS container: stored ZIP with mimetype, manifest.json and deck.md. deck.md is Markdown: slides separated by `---`,
 //! `# Title`, `- bullet`, `> speaker note`, and `<!-- key: value -->` directives (theme, layout, transition, shape).
 use omni_common::zipio;
+pub mod pptx;
 
 macro_rules! named_enum { ($name:ident { $($v:ident = $s:expr),+ }) => {
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub enum $name { #[default] $($v),+ }
@@ -13,7 +14,7 @@ macro_rules! named_enum { ($name:ident { $($v:ident = $s:expr),+ }) => {
 named_enum!(Layout { Content = "content", Title = "title", Section = "section", Blank = "blank" });
 named_enum!(Transition { None = "none", Fade = "fade", Push = "push", Wipe = "wipe" });
 named_enum!(Theme { Office = "office", Ocean = "ocean", Forest = "forest", Sunset = "sunset", Mono = "mono" });
-named_enum!(ShapeKind { Rect = "rect", Ellipse = "ellipse", TextBox = "textbox", Line = "line", Image = "image" });
+named_enum!(ShapeKind { Rect = "rect", Ellipse = "ellipse", TextBox = "textbox", Line = "line", Image = "image", RoundRect = "roundrect", Triangle = "triangle", Arrow = "arrow", Star = "star" });
 
 pub struct ThemeColors { pub bg: u32, pub title: u32, pub text: u32, pub accent: u32 }
 impl Theme {

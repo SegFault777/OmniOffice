@@ -11,9 +11,13 @@ pub enum Align { #[default] Left, Center, Right, Justify }
 
 /// A formatted piece of text. `size` is in points (None = style default), `color` is 0xRRGGBB (None = automatic).
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
-pub struct Run { pub text: String, pub bold: bool, pub italic: bool, pub underline: bool, pub strike: bool, pub size: Option<u8>, pub color: Option<u32> }
+pub struct Run { pub text: String, pub bold: bool, pub italic: bool, pub underline: bool, pub strike: bool, pub size: Option<u8>, pub color: Option<u32>,
+    /// Hyperlink target (None = not a link).
+    pub link: Option<String>,
+    /// Character spacing in half points (None = normal); negative values condense.
+    pub spacing: Option<i8> }
 impl Run {
-    pub fn fmt_eq(&self, o: &Run) -> bool { self.bold == o.bold && self.italic == o.italic && self.underline == o.underline && self.strike == o.strike && self.size == o.size && self.color == o.color }
+    pub fn fmt_eq(&self, o: &Run) -> bool { self.bold == o.bold && self.italic == o.italic && self.underline == o.underline && self.strike == o.strike && self.size == o.size && self.color == o.color && self.link == o.link && self.spacing == o.spacing }
     pub fn plain(t: &str) -> Run { Run { text: t.into(), ..Default::default() } }
 }
 /// An embedded picture (PNG/JPEG/GIF bytes) with its pixel size.
@@ -21,7 +25,9 @@ impl Run {
 pub struct Image { pub data: std::sync::Arc<Vec<u8>>, pub w: u32, pub h: u32, pub alt: String }
 /// A paragraph. A table row is a paragraph with `table = true` whose cells are separated by '\t'; an image paragraph has `image` set.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
-pub struct Para { pub style: Style, pub align: Align, pub runs: Vec<Run>, pub table: bool, pub image: Option<Image> }
+pub struct Para { pub style: Style, pub align: Align, pub runs: Vec<Run>, pub table: bool, pub image: Option<Image>,
+    /// Line spacing in percent of the single spacing (None = style default).
+    pub spacing: Option<u16> }
 impl Para {
     pub fn plain(t: &str) -> Para { Para { runs: vec![Run::plain(t)], ..Default::default() } }
     pub fn text(&self) -> String { self.runs.iter().map(|r| r.text.as_str()).collect() }
@@ -57,14 +63,30 @@ impl Para {
         (a, b)
     }
 }
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Doc { pub paras: Vec<Para> }
-impl Default for Doc { fn default() -> Self { Doc { paras: vec![Para::default()] } } }
+/// Page geometry in millimetres (portrait width/height, margin on all sides).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Page { pub w_mm: u16, pub h_mm: u16, pub margin_mm: u16 }
+impl Default for Page { fn default() -> Self { Page::A4 } }
+impl Page {
+    pub const A4: Page = Page { w_mm: 210, h_mm: 297, margin_mm: 25 };
+    pub const A5: Page = Page { w_mm: 148, h_mm: 210, margin_mm: 20 };
+    pub const B5: Page = Page { w_mm: 176, h_mm: 250, margin_mm: 20 };
+    pub const LETTER: Page = Page { w_mm: 216, h_mm: 279, margin_mm: 25 };
+    pub const LEGAL: Page = Page { w_mm: 216, h_mm: 356, margin_mm: 25 };
+    /// Same paper turned by 90 degrees.
+    pub fn landscape(self) -> Page { Page { w_mm: self.w_mm.max(self.h_mm), h_mm: self.w_mm.min(self.h_mm), ..self } }
+    pub fn portrait(self) -> Page { Page { w_mm: self.w_mm.min(self.h_mm), h_mm: self.w_mm.max(self.h_mm), ..self } }
+    pub fn is_landscape(&self) -> bool { self.w_mm > self.h_mm }
+}
+/// A document. `header`/`footer` are single lines; `{page}` is replaced by the page number.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Doc { pub paras: Vec<Para>, pub header: String, pub footer: String, pub page: Page }
+impl Default for Doc { fn default() -> Self { Doc { paras: vec![Para::default()], header: String::new(), footer: String::new(), page: Page::A4 } } }
 impl Doc {
     pub fn from_plain(s: &str) -> Doc {
         let mut p: Vec<Para> = s.replace("\r\n", "\n").split('\n').map(Para::plain).collect();
         if p.len() > 1 && p.last().map_or(false, |x| x.is_empty()) { p.pop(); }
-        Doc { paras: p }
+        Doc { paras: p, ..Default::default() }
     }
     pub fn plain(&self) -> String { self.paras.iter().map(|p| p.text() + "\n").collect() }
     pub fn words(&self) -> usize { self.paras.iter().map(|p| p.text().split_whitespace().count()).sum() }

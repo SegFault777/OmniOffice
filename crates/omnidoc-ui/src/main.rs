@@ -5,7 +5,8 @@
 use omnidoc_core::{cmd, edit::Editor, formats, model::*, spell::Dict};
 use skia_safe::{surfaces, textlayout::*, Color, Data, Font, FontMgr, FontStyle, Image as SkImage, Paint, PaintStyle, Path, Rect};
 use omni_common::config;
-use omni_shell::icon;
+use omni_shell::chrome::{self, Chrome, Item, Out};
+use omni_shell::{icon, inside as hit_in};
 use std::{cell::RefCell, collections::HashMap, num::NonZeroU32, path::PathBuf, sync::Arc, time::{Duration, Instant}};
 use winit::{
     dpi::{LogicalPosition, LogicalSize}, event::*, event_loop::{ControlFlow, EventLoop}, keyboard::{Key, ModifiersState, NamedKey}, window::Window,
@@ -24,6 +25,16 @@ fn inside(r: &Rect, p: (f32, f32)) -> bool { p.0 >= r.left && p.0 <= r.right && 
 
 thread_local! { static IMGS: RefCell<HashMap<usize, Option<SkImage>>> = RefCell::new(HashMap::new()); }
 /// Draw an embedded picture, decoding it once (cached by the address of its shared bytes).
+const QAT_OPTIONS: [&str; 5] = ["file.new", "file.open", "file.save", "edit.undo", "edit.redo"];
+/// Commands as the shared chrome sees them (quick access toolbar buttons, command palette).
+fn items() -> Vec<Item> { cmd::COMMANDS.iter().map(|c| Item { id: c.id, label: c.title, icon: cmd::icon(c.id), tab: c.tab }).collect() }
+/// Opens http(s)/mailto addresses with the system browser; any other scheme is ignored.
+fn open_url(u: &str) {
+    if !(u.starts_with("http://") || u.starts_with("https://") || u.starts_with("mailto:")) { return; }
+    #[cfg(target_os = "windows")] { let _ = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", u]).spawn(); }
+    #[cfg(target_os = "macos")] { let _ = std::process::Command::new("open").arg(u).spawn(); }
+    #[cfg(all(unix, not(target_os = "macos")))] { let _ = std::process::Command::new("xdg-open").arg(u).spawn(); }
+}
 fn draw_img(c: &skia_safe::Canvas, img: &Image, r: Rect) {
     IMGS.with(|m| { let mut m = m.borrow_mut(); let e = m.entry(Arc::as_ptr(&img.data) as usize).or_insert_with(|| SkImage::from_encoded(Data::new_copy(&img.data)));
         if let Some(i) = e { c.draw_image_rect(&*i, None, r, &Paint::default()); } });
@@ -37,7 +48,7 @@ fn squiggle(c: &skia_safe::Canvas, r: Rect) {
 }
 struct App {
     ed: Editor, path: Option<PathBuf>, dark: bool, tab: &'static str, ribbon: bool, nav: bool, focus: bool, zoom: f32, scroll: f32, follow: bool,
-    palette: Option<(String, usize)>, find: Option<(String, String, bool, bool)>, preedit: String, mods: ModifiersState, mouse: (f32, f32), drag: bool,
+    chrome: Chrome, symbols: Option<usize>, manuscript: bool, prompt: Option<(&'static str, String, String)>, find: Option<(String, String, bool, bool)>, preedit: String, mods: ModifiersState, mouse: (f32, f32), drag: bool,
     toast: String, fc: FontCollection, hot: Vec<(Rect, String)>, lay: Vec<(Paragraph, f32)>, page_x: f32, view_h: f32, sf: f32, ime_pos: (f32, f32),
     recent: Vec<String>, ctx: Option<(f32, f32)>, marks: bool, stats: bool, ribbon_scroll: f32, ribbon_w: f32, last_click: (Instant, (f32, f32), u8), last_autosave: Instant,
     spell: Option<Dict>, spell_on: bool, ctx_extra: Vec<String>,
@@ -46,7 +57,7 @@ impl App {
     fn new() -> Self {
         let mut fc = FontCollection::new(); fc.set_default_font_manager(FontMgr::default(), None);
         App { ed: Editor::new(Doc::default()), path: None, dark: false, tab: "Home", ribbon: true, nav: true, focus: false, zoom: 1.0, scroll: 0.0, follow: false,
-            palette: None, find: None, preedit: String::new(), mods: ModifiersState::empty(), mouse: (0., 0.), drag: false, toast: String::new(), fc, hot: vec![], lay: vec![],
+            chrome: Chrome::new(0x2B579A, config::config_dir().join("omnidoc-qat.txt"), &["file.save", "edit.undo", "edit.redo"], &QAT_OPTIONS, "view.ribbon", &|l| cmd::COMMANDS.iter().any(|c| c.id == l)), symbols: None, manuscript: false, prompt: None, find: None, preedit: String::new(), mods: ModifiersState::empty(), mouse: (0., 0.), drag: false, toast: String::new(), fc, hot: vec![], lay: vec![],
             page_x: 0., view_h: 0., sf: 1.0, ime_pos: (0., 0.),
             recent: config::recent_load("omnidoc"), ctx: None, marks: false, stats: false, ribbon_scroll: 0., ribbon_w: 0., last_click: (Instant::now(), (0., 0.), 0), last_autosave: Instant::now(),
             spell: Dict::load_default(&[config::config_dir().join("dictionary.txt"), config::config_dir().join("omnidoc-user-dict.txt")]), spell_on: true, ctx_extra: vec![] }
@@ -66,12 +77,14 @@ impl App {
         let mut b = ParagraphBuilder::new(&ps, &self.fc);
         let ink = self.th().ink; let colw = w / ncols.max(1) as f32; let mut cell_w = 0f32;
         let mut put = |b: &mut ParagraphBuilder, r: &Run, ul: bool| {
-            let px = r.size.map_or(size, |s| s as f32) * self.zoom * 1.333; let fcolor = r.color.unwrap_or(ink);
+            let px = r.size.map_or(size, |s| s as f32) * self.zoom * 1.333; let fcolor = r.color.unwrap_or(if r.link.is_some() { 0x0563C1 } else { ink });
             let mut t = TextStyle::new(); t.set_font_size(px); t.set_color(col(fcolor));
             t.set_font_families(if p.style == Style::Code { MONO } else { FAMS });
             t.set_font_style(match (bold || r.bold, r.italic) { (true, true) => FontStyle::bold_italic(), (true, false) => FontStyle::bold(), (false, true) => FontStyle::italic(), _ => FontStyle::normal() });
-            let mut deco = TextDecoration::NO_DECORATION; if r.underline || ul { deco |= TextDecoration::UNDERLINE; } if r.strike { deco |= TextDecoration::LINE_THROUGH; }
+            let mut deco = TextDecoration::NO_DECORATION; if r.underline || ul || r.link.is_some() { deco |= TextDecoration::UNDERLINE; } if r.strike { deco |= TextDecoration::LINE_THROUGH; }
             if deco != TextDecoration::NO_DECORATION { t.set_decoration_type(deco); t.set_decoration_color(col(fcolor)); }
+            if let Some(sp) = p.spacing { t.set_height(sp as f32 / 100. * 1.2); t.set_height_override(true); }
+            if let Some(ls) = r.spacing { t.set_letter_spacing(ls as f32 * 0.5 * 1.333 * self.zoom); }
             b.push_style(&t);
             if p.table && r.text.contains('\t') {
                 for (i, part) in r.text.split('\t').enumerate() {
@@ -141,36 +154,55 @@ impl App {
         }
     }
     fn run(&mut self, id: &str) {
-        if let Some(t) = id.strip_prefix("tab:") { self.tab = ["File", "Home", "Insert", "Review", "View"].into_iter().find(|x| *x == t).unwrap_or("Home"); return; }
+        if let Some(ch) = id.strip_prefix("sym:") { self.ed.insert(ch); return; }
+        if let Some(i) = id.strip_prefix("sym.tab:").and_then(|n| n.parse::<usize>().ok()) { self.symbols = Some(i); return; }
+        if let Some(t) = id.strip_prefix("tab:") { self.tab = ["File", "Home", "Insert", "Layout", "Review", "View"].into_iter().find(|x| *x == t).unwrap_or("Home"); return; }
         if let Some(w) = id.strip_prefix("spell:fix:") { self.ed.select_word(); self.ed.insert(w); self.follow = true; return; }
         if let Some(w) = id.strip_prefix("spell:add:") { if let Some(d) = self.spell.as_mut() { d.add(w); } let f = config::config_dir().join("omnidoc-user-dict.txt"); let _ = std::fs::create_dir_all(config::config_dir()); let old = std::fs::read_to_string(&f).unwrap_or_default(); let _ = std::fs::write(f, format!("{old}{w}\n")); self.toast = format!("Added \"{w}\" to the dictionary"); return; }
         if let Some(i) = id.strip_prefix("recent:").and_then(|x| x.parse::<usize>().ok()) { if let Some(p) = self.recent.get(i).cloned() { self.open_path(PathBuf::from(p)); } return; }
         match id {
-            "file.new" => { self.ed = Editor::new(Doc::default()); self.path = None; }
+            "insert.symbol" => self.symbols = if self.symbols.is_some() { None } else { Some(0) },
+            "edit.pasteplain" => if let Ok(t) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) { self.ed.insert_plain(&t); },
+            "link.set" => { let cur = self.ed.link_at(self.ed.cur).unwrap_or_else(|| "https://".into()); self.prompt = Some(("link", "Link address (empty = cancel)".into(), cur)); }
+            "header.edit" => self.prompt = Some(("header", "Header text ({page} = page number)".into(), self.ed.doc.header.clone())),
+            "footer.edit" => self.prompt = Some(("footer", "Footer text ({page} = page number)".into(), self.ed.doc.footer.clone())),
+            "view.manuscript" => { self.manuscript = !self.manuscript; self.toast = if self.manuscript { "Manuscript paper view (read only, Esc to leave)".into() } else { String::new() }; }
+            "file.new" => { self.ed = Editor::new(Doc::default()); self.path = None; self.manuscript = false; }
             "file.open" => self.open(), "file.save" => self.save(false), "file.saveas" => self.save(true),
             "view.outline" => self.nav = !self.nav, "view.focus" => self.focus = !self.focus, "view.dark" => self.dark = !self.dark,
-            "view.ribbon" => self.ribbon = !self.ribbon, "view.zoomin" => self.zoom = (self.zoom + 0.1).min(3.), "view.zoomout" => self.zoom = (self.zoom - 0.1).max(0.5),
+            "view.ribbon" => self.ribbon = !self.ribbon, "view.zoomin" | "zoom.in" => self.zoom = (self.zoom + 0.1).min(3.), "view.zoomout" | "zoom.out" => self.zoom = (self.zoom - 0.1).max(0.5),
             "find.open" => self.find = Some((self.ed.selected_text(), String::new(), false, false)),
             "find.regex" => match self.find.as_mut() { Some(f) => f.3 = !f.3, None => self.find = Some((String::new(), String::new(), false, true)) },
-            "view.marks" => self.marks = !self.marks, "image.insert" => self.insert_image(), "spell.toggle" => self.toggle_spell(), "tools.stats" => self.stats = !self.stats, "palette.open" => self.palette = Some((String::new(), 0)),
+            "view.marks" => self.marks = !self.marks, "image.insert" => self.insert_image(), "spell.toggle" => self.toggle_spell(), "tools.stats" => self.stats = !self.stats, "palette.open" => self.chrome.open_palette(),
             "edit.copy" | "edit.cut" => { let t = self.ed.selected_text(); if !t.is_empty() { if let Ok(mut c) = arboard::Clipboard::new() { let _ = c.set_text(t); } if id == "edit.cut" { self.ed.delete_selection(); } } }
             "edit.paste" => if let Ok(t) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) { self.ed.insert(&t); },
             _ => { cmd::exec(&mut self.ed, id); }
         }
         self.follow = true;
     }
+    fn apply_prompt(&mut self, kind: &str, t: &str) {
+        match kind {
+            "link" => if !t.is_empty() { let u = if t.contains(':') { t.to_string() } else { format!("https://{t}") }; self.ed.set_link(Some(u)); },
+            "header" => self.ed.set_header(t), "footer" => self.ed.set_footer(t), _ => {}
+        }
+    }
     fn key(&mut self, e: &KeyEvent) {
         if e.state != ElementState::Pressed { return; }
         let shift = self.mods.shift_key();
         if self.stats && matches!(e.logical_key, Key::Named(NamedKey::Escape)) { self.stats = false; return; }
-        if let Some((q, sel)) = self.palette.as_mut() {
+        match self.chrome.key(e, self.mods, &items()) { Out::Run(id) => { self.run(&id); return; } Out::Done => return, Out::Pass => {} }
+        if self.symbols.is_some() && matches!(e.logical_key, Key::Named(NamedKey::Escape)) { self.symbols = None; return; }
+        if let Some((kind, _, text)) = self.prompt.as_mut() {
             match &e.logical_key {
-                Key::Named(NamedKey::Escape) => self.palette = None,
-                Key::Named(NamedKey::ArrowDown) => *sel += 1, Key::Named(NamedKey::ArrowUp) => *sel = sel.saturating_sub(1),
-                Key::Named(NamedKey::Backspace) => { q.pop(); *sel = 0; }
-                Key::Named(NamedKey::Enter) => { let id = cmd::search(q).get(*sel).map(|c| c.id); self.palette = None; if let Some(id) = id { self.run(id); } }
-                _ => if let Some(t) = &e.text { if !self.mods.control_key() { q.push_str(t); *sel = 0; } },
+                Key::Named(NamedKey::Escape) => self.prompt = None,
+                Key::Named(NamedKey::Backspace) => { text.pop(); }
+                Key::Named(NamedKey::Enter) => { let (kind, t) = (*kind, text.trim().to_string()); self.prompt = None; self.apply_prompt(kind, &t); }
+                _ => if !self.mods.control_key() && !self.mods.alt_key() { if let Some(t) = &e.text { text.push_str(t); } },
             }
+            return;
+        }
+        if self.manuscript && !(self.mods.control_key() || self.mods.super_key()) {
+            match &e.logical_key { Key::Named(NamedKey::Escape) => self.manuscript = false, Key::Named(NamedKey::PageDown) => self.scroll += self.view_h * 0.9, Key::Named(NamedKey::PageUp) => self.scroll = (self.scroll - self.view_h * 0.9).max(0.), _ => {} }
             return;
         }
         if let Some((q, r, f2, rx)) = self.find.as_mut() {
@@ -210,14 +242,21 @@ impl App {
     fn click(&mut self) {
         let m = self.mouse;
         if self.stats { self.stats = false; return; }
+        { let hit = self.hot.iter().rev().find(|(r, _)| hit_in(r, m)).map(|x| x.1.clone());
+          match self.chrome.mouse(hit.as_deref(), m.0, m.1, false, false, &|_| false) { Out::Run(id) => { self.run(&id); return; } Out::Done => return, Out::Pass => {} } }
         if self.ctx.take().is_some() {
             if let Some(id) = self.hot.iter().rev().find(|(r, _)| inside(r, m)).and_then(|x| x.1.strip_prefix("ctx:").map(String::from)) { self.run(&id); }
             return;
         }
         if let Some(id) = self.hot.iter().rev().find(|(r, _)| inside(r, m)).map(|x| x.1.clone()) {
+            if id == "zoom.track" { if let Some(z) = chrome::zoom_at(&self.hot, m.0, (0.5, 3.0)) { self.zoom = z; } return; }
             if let Some(i) = id.strip_prefix("nav:").and_then(|x| x.parse().ok()) { self.ed.mv((i, 0), false); self.follow = true; } else { self.run(&id); }
             return;
         }
+        if self.symbols.is_some() { let hit = self.hot.iter().rev().find(|(r, _)| hit_in(r, m)).map(|x| x.1.clone()); match hit { Some(h) if h.starts_with("sym") => self.run(&h), _ => self.symbols = None } return; }
+        if self.prompt.take().is_some() { return; }
+        if self.manuscript { return; }
+        if (self.mods.control_key() || self.mods.super_key()) && !self.lay.is_empty() && m.0 >= self.page_x { if let Some(u) = self.ed.link_at(self.page_hit()) { open_url(&u); return; } }
         if !self.lay.is_empty() && m.0 >= self.page_x { let p = self.page_hit(); self.ed.mv(p, false); self.ed.anchor = Some(p);
             let n = if self.last_click.0.elapsed() < Duration::from_millis(400) && (self.last_click.1 .0 - m.0).abs() < 5. && (self.last_click.1 .1 - m.1).abs() < 5. { self.last_click.2 % 3 + 1 } else { 1 };
             self.last_click = (Instant::now(), m, n);
@@ -233,6 +272,9 @@ impl App {
     }
     fn ctx_items(&self) -> Vec<String> { let mut v = self.ctx_extra.clone(); v.extend(cmd::context_menu(self.ed.range().is_some()).into_iter().map(String::from)); v }
     fn right_click(&mut self) {
+        let m = self.mouse; let in_ribbon = !self.focus && m.1 > chrome::TITLE_H && m.1 < 36. + 28. + if self.ribbon { 84. } else { 0. };
+        if in_ribbon { let hit = self.hot.iter().rev().find(|(r, _)| hit_in(r, m)).map(|x| x.1.clone());
+            if let Out::Done = self.chrome.mouse(hit.as_deref(), m.0, m.1, true, true, &|h| cmd::COMMANDS.iter().any(|c| c.id == h)) { return; } }
         if !self.lay.is_empty() && self.mouse.0 >= self.page_x && self.mouse.1 > self.body_top() && self.ed.range().is_none() { let p = self.page_hit(); self.ed.mv(p, false); }
         self.ctx_extra.clear();
         if let (true, Some(d)) = (self.spell_on, self.spell.as_ref()) {
@@ -242,7 +284,29 @@ impl App {
         }
         self.ctx = Some(self.mouse);
     }
-    fn page_hit(&self) -> (usize, usize) { self.hit(self.mouse.0 - self.page_x - 72. * self.zoom, self.mouse.1 + self.scroll - self.body_top() - 40.) }
+    /// Page width, height and margin in CSS pixels (96 dpi) for the document's paper.
+    fn page_px(&self) -> (f32, f32, f32) { let p = self.ed.doc.page; let k = 96. / 25.4; (p.w_mm as f32 * k, p.h_mm as f32 * k, p.margin_mm as f32 * k) }
+    /// Read-only view of the document on 20 x 10 manuscript paper (see `omnidoc_core::manuscript`).
+    fn draw_manuscript(&mut self, c: &skia_safe::Canvas, w: f32, h: f32, top: f32, nav_w: f32, status_h: f32) -> usize {
+        let t = self.th(); let rows = omnidoc_core::manuscript::layout(&self.ed.doc, omnidoc_core::manuscript::COLS); let (nc, nr) = (omnidoc_core::manuscript::COLS, omnidoc_core::manuscript::ROWS);
+        let cell = 30. * self.zoom; let (gw, gh, gap) = (nc as f32 * cell, nr as f32 * cell, 28.); let pages = omnidoc_core::manuscript::page_count(rows.len());
+        let total = pages as f32 * (gh + gap) + 40.; self.view_h = h - top - status_h; self.scroll = self.scroll.clamp(0., (total - self.view_h).max(0.));
+        self.page_x = nav_w + ((w - nav_w - gw) / 2.).max(0.);
+        c.save(); c.clip_rect(Rect::new(nav_w, top, w, h - status_h), None, false);
+        let mut lp = Paint::default(); lp.set_style(PaintStyle::Stroke); lp.set_stroke_width(1.); lp.set_color(col(0x6FAF8E));
+        for pg in 0..pages {
+            let y0 = top + 16. - self.scroll + pg as f32 * (gh + gap); if y0 > h || y0 + gh < top { continue; }
+            rrect(c, Rect::new(self.page_x - 10., y0 - 10., self.page_x + gw + 10., y0 + gh + 10.), 3., t.paper);
+            for k in 0..=nc { let x = self.page_x + k as f32 * cell; c.draw_line((x, y0), (x, y0 + gh), &lp); } for k in 0..=nr { let y = y0 + k as f32 * cell; c.draw_line((self.page_x, y), (self.page_x + gw, y), &lp); }
+            let pf = self.ui_font(11., false); text(c, &pf, &format!("{} / {}", pg + 1, pages), self.page_x + gw - 40., y0 + gh + 22., 0x8A9099);
+            for r in 0..nr { let Some(row) = rows.get(pg * nr + r) else { break }; for (ci, s) in row.iter().enumerate() { if s.is_empty() { continue; }
+                let n = s.chars().count(); let px = if n > 1 { cell * 0.46 } else { cell * 0.66 }; let f = self.ui_font(px, false); let tw = f.measure_str(s, None).0;
+                text(c, &f, s, self.page_x + ci as f32 * cell + (cell - tw) / 2., y0 + r as f32 * cell + cell * 0.5 + px * 0.33, t.ink); } }
+        }
+        c.restore();
+        pages
+    }
+    fn page_hit(&self) -> (usize, usize) { self.hit(self.mouse.0 - self.page_x - self.page_px().2 * self.zoom, self.mouse.1 + self.scroll - self.body_top() - 40.) }
     fn body_top(&self) -> f32 { if self.focus { 0. } else { 36. + 28. + if self.ribbon { 84. } else { 0. } + if self.find.is_some() { 34. } else { 0. } } }
 }
 
@@ -256,22 +320,26 @@ impl App {
         let (f, fb) = (self.ui_font(12.5, false), self.ui_font(12.5, true));
         let top = self.body_top(); let nav_w = if self.nav && !self.focus { 230. } else { 0. }; let status_h = if self.focus { 0. } else { 24. };
         // ---- document ----
-        let page_w = (794. * self.zoom).min(w - nav_w - 24.).max(200.); self.page_x = nav_w + ((w - nav_w - page_w) / 2.).max(0.);
-        let inner = page_w - 144. * self.zoom;
+        let (pw_px, ph_px, mg) = self.page_px(); let page_w = (pw_px * self.zoom).min(w - nav_w - 24.).max(200.); self.page_x = nav_w + ((w - nav_w - page_w) / 2.).max(0.);
+        let inner = page_w - 2. * mg * self.zoom;
         let pre = self.ed.cur.0;
         self.lay.clear(); let mut y = 0.;
         for (i, p) in self.ed.doc.paras.iter().enumerate() { let pa = self.build(p, inner, (i == pre).then_some(self.ed.cur.1), self.ncols(i)); let hh = pa.height() + if p.table { 2. } else { 8. } * self.zoom; self.lay.push((pa, y)); y += hh; }
         let total = y + 80.; self.view_h = h - top - status_h;
         if self.follow { let (_, cy, ch) = self.locate(self.ed.cur); let cy = cy + 40.; if cy < self.scroll { self.scroll = cy - 20. } else if cy + ch > self.scroll + self.view_h { self.scroll = cy + ch - self.view_h + 40. } self.follow = false; }
         self.scroll = self.scroll.clamp(0., (total + 80. - self.view_h).max(0.));
+        let mut st = (0f32, 1f32, 1i32); // (cursor y, page content height, page count) for the status bar
+        if self.manuscript { st.2 = self.draw_manuscript(c, w, h, top, nav_w, status_h) as i32; } else {
         c.save(); c.clip_rect(Rect::new(nav_w, top, w, h - status_h), None, false);
         let page = Rect::new(self.page_x, top + 16. - self.scroll, self.page_x + page_w, top + 16. - self.scroll + total + 60.);
         rrect(c, page.with_outset((1., 1.)), 2., t.line); rrect(c, page, 2., t.paper);
-        // page guides: A4 content height at 96 dpi (1123 px minus 72 px margins top and bottom)
-        let ph = 979. * self.zoom; let pages = (((total - 80.) / ph).ceil() as i32).max(1);
+        { let hf = self.ui_font(11. * self.zoom, false); let cx = self.page_x + page_w / 2.;
+          for (txt, y) in [(&self.ed.doc.header, page.top + mg * self.zoom * 0.55), (&self.ed.doc.footer, page.bottom - mg * self.zoom * 0.4)] { if txt.is_empty() { continue; } let s = txt.replace("{page}", "1"); let tw = hf.measure_str(&s, None).0; text(c, &hf, &s, cx - tw / 2., y, 0x8A9099); } }
+        // page guides: content height of the paper (page height minus the margins at top and bottom)
+        let ph = (ph_px - 2. * mg) * self.zoom; let pages = (((total - 80.) / ph).ceil() as i32).max(1);
         for k in 1..pages { let yy = top + 16. - self.scroll + 40. + k as f32 * ph; if yy > top && yy < h {
             let mut p = Paint::default(); p.set_color(col(t.line)); c.draw_rect(Rect::new(self.page_x, yy - 1., self.page_x + page_w, yy + 1.), &p); text(c, &f, &format!("Page {}", k + 1), self.page_x + page_w - 70., yy - 5., 0x8A9099); } }
-        let (ox, oy) = (self.page_x + 72. * self.zoom, top - self.scroll + 40.);
+        let (ox, oy) = (self.page_x + mg * self.zoom, top - self.scroll + 40.);
         if let Some((a, b)) = self.ed.range() {
             for i in a.0..=b.0 {
                 let tx = self.ed.doc.paras[i].text(); let (s, e) = (if i == a.0 { a.1 } else { 0 }, if i == b.0 { b.1 } else { tx.chars().count() });
@@ -291,10 +359,10 @@ impl App {
                 for (s0, e0) in d.misspelled(&tx) { for bx in pa.get_rects_for_range(u16of(&tx, s0)..u16of(&tx, e0), RectHeightStyle::Max, RectWidthStyle::Tight) { squiggle(c, bx.rect.with_offset((ox, top_y))); } } } }
         }
         let (cx, cy, ch) = self.locate(self.ed.cur); let mut p = Paint::default(); p.set_color(col(t.ink)); c.draw_rect(Rect::new(ox + cx, oy + cy, ox + cx + 1.5, oy + cy + ch), &p);
-        self.ime_pos = (ox + cx, oy + cy + ch);
+        self.ime_pos = (ox + cx, oy + cy + ch); st = (cy, ph, pages);
         if self.marks { let mf = self.ui_font(12., false); for i in 0..self.lay.len() { let (x, y, h) = self.locate((i, self.ed.doc.paras[i].len())); text(c, &mf, "¶", ox + x + 4., oy + y + h * 0.75, 0x8A9099); } }
         if self.preedit.is_empty() { if let Some(g) = self.ed.completion() { let gf = self.ui_font(14.5 * 1.333 * self.zoom, false); text(c, &gf, &g, ox + cx + 1., oy + cy + ch * 0.78, 0x8A9099); } }
-        c.restore();
+        c.restore(); }
         if self.focus { return; }
         // ---- navigation pane (headings) ----
         if nav_w > 0. {
@@ -313,15 +381,14 @@ impl App {
             for (k, (lab, val)) in [("Find", q), ("Replace", r)].into_iter().enumerate() { let x = 12. + k as f32 * 280.; let rr = Rect::new(x + 58., by + 5., x + 270., by + 29.); text(c, &f, lab, x, by + 22., t.ink); rrect(c, rr, 4., if (k == 1) == f2 { t.accent } else { t.line }); rrect(c, rr.with_inset((1.5, 1.5)), 3., t.paper); text(c, &f, &val, rr.left + 6., by + 22., t.ink); }
             text(c, &f, &format!("[{}] Regex (Alt+R)   Enter: next   Shift+Enter: replace   Ctrl+Enter: replace all   Tab: switch   Esc: close", if rx { "x" } else { " " }), 580., by + 22., t.ink);
         }
-        // ---- title bar + search box ----
-        let mut p = Paint::default(); p.set_color(col(t.accent)); c.draw_rect(Rect::new(0., 0., w, 36.), &p);
-        let name = self.path.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("Untitled").to_string();
-        text(c, &fb, &format!("OmniDoc  |  {}  {}", name, if self.ed.dirty { "- Unsaved" } else { "- Saved" }), 12., 23., 0xFFFFFF);
-        let sb = Rect::new(w / 2. - 180., 6., w / 2. + 180., 30.); rrect(c, sb, 12., 0xFFFFFF); icon(c, "search", sb.left + 12., 9., 18., 0x555B66); text(c, &f, "Search commands  (Ctrl+Shift+P)", sb.left + 38., 23., 0x555B66); self.hot.push((sb, "palette.open".into()));
+        // ---- title bar, quick access toolbar, command search (shared with OmniCel and OmniShow) ----
+        let name = self.path.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("Untitled").to_string(); self.chrome.accent = t.accent;
+        { let mut hot = std::mem::take(&mut self.hot); let en = |id: &str| match id { "edit.undo" => self.ed.can_undo(), "edit.redo" => self.ed.can_redo(), _ => true };
+          self.chrome.draw_title(c, w, "OmniDoc", &name, self.ed.dirty, &items(), &en, self.mouse, &|c, s, x, y, sz, b, k| text(c, &self.ui_font(sz, b), s, x, y, k), &mut hot); self.hot = hot; }
         // ---- tabs ----
         let mut p = Paint::default(); p.set_color(col(t.bar)); c.draw_rect(Rect::new(0., 36., w, 36. + 28. + if self.ribbon { 84. } else { 0. }), &p);
         let mut x = 10.;
-        for tb in ["File", "Home", "Insert", "Review", "View"] {
+        for tb in ["File", "Home", "Insert", "Layout", "Review", "View"] {
             let tw = f.measure_str(tb, None).0 + 24.; let r = Rect::new(x, 38., x + tw, 64.);
             text(c, if tb == self.tab { &fb } else { &f }, tb, x + 12., 56., t.ink);
             if tb == self.tab { let mut p = Paint::default(); p.set_color(col(t.accent)); c.draw_rect(Rect::new(x + 8., 62., x + tw - 8., 64.), &p); }
@@ -342,15 +409,16 @@ impl App {
                 let ic = cmd::icon(cm.id); let lf = self.ui_font(11.5, false);
                 let bw = if ic.is_empty() { (bf.measure_str(cm.title, None).0 + 22.).max(46.) } else { (lf.measure_str(cm.title, None).0 + 16.).max(52.) }; let r = Rect::new(x, ry + 6., x + bw, ry + 62.);
                 let on = (cm.id == "fmt.bold" && fa) || (cm.id == "fmt.italic" && fi) || (cm.id == "fmt.underline" && fu) || (cm.id == "view.dark" && self.dark) || (cm.id == "view.outline" && self.nav) || (cm.id == "fmt.painter" && self.ed.painter.is_some()) || (cm.id == "view.marks" && self.marks) || (cm.id == "tools.autocorrect" && self.ed.autocorrect_on) || (cm.id == "tools.complete" && self.ed.completion_on);
-                if on || inside(&r, self.mouse) { rrect(c, r, 6., if on { t.line } else { t.bar2 }); }
+                let en = match cm.id { "edit.undo" => self.ed.can_undo(), "edit.redo" => self.ed.can_redo(), _ => true }; let ink = if en { t.ink } else if self.dark { 0x6B7078 } else { 0xA7ADB5 };
+                if on || (en && inside(&r, self.mouse)) { rrect(c, r, 6., if on { t.line } else { t.bar2 }); }
                 if ic.is_empty() {
                     text(c, &bf, cm.title, x + (bw - bf.measure_str(cm.title, None).0) / 2., ry + 30., t.ink);
                     if !cm.keys.is_empty() { let kf = self.ui_font(9.5, false); let kw = kf.measure_str(cm.keys, None).0; text(c, &kf, cm.keys, x + (bw - kw) / 2., ry + 52., 0x8A9099); }
                 } else {
-                    icon(c, ic, x + (bw - 26.) / 2., ry + 9., 26., if on { t.accent } else { t.ink });
-                    text(c, &lf, cm.title, x + (bw - lf.measure_str(cm.title, None).0) / 2., ry + 52., t.ink);
+                    icon(c, ic, x + (bw - 26.) / 2., ry + 9., 26., if on { t.accent } else { ink });
+                    text(c, &lf, cm.title, x + (bw - lf.measure_str(cm.title, None).0) / 2., ry + 52., ink);
                 }
-                self.hot.push((r, cm.id.into())); x += bw + 4.;
+                if en { self.hot.push((r, cm.id.into())); } x += bw + 4.;
             }
             if self.tab == "File" {
                 end_group(c, group, gstart, x - 6.); group = "Recent"; x += 10.; gstart = x;
@@ -365,9 +433,8 @@ impl App {
         // ---- status bar ----
         let mut p = Paint::default(); p.set_color(col(t.bar)); c.draw_rect(Rect::new(0., h - status_h, w, h), &p);
         let fmt = self.path.as_ref().and_then(|p| p.extension()).and_then(|e| e.to_str()).unwrap_or("omd").to_uppercase();
-        text(c, &f, &format!("Page {} of {}    Words: {}    {}    {}", ((cy / ph).floor() as i32 + 1).min(pages), pages, self.ed.doc.words(), fmt, self.toast), 10., h - 8., t.ink);
-        for (lab, id, dx) in [("-", "view.zoomout", 110.), ("+", "view.zoomin", 24.)] { let r = Rect::new(w - dx - 40., h - 22., w - dx - 16., h - 2.); let _ = lab; icon(c, if id == "view.zoomin" { "zoom_in" } else { "zoom_out" }, r.left + 1., r.top + 1., 22., t.ink); self.hot.push((r, id.into())); }
-        text(c, &f, &format!("{}%", (self.zoom * 100.) as i32), w - 90., h - 8., t.ink);
+        text(c, &f, &format!("Page {} of {}    Words: {}    {}    {}", ((st.0 / st.1).floor() as i32 + 1).clamp(1, st.2), st.2, self.ed.doc.words(), fmt, self.toast), 10., h - 8., t.ink);
+        { let mut hot = std::mem::take(&mut self.hot); chrome::zoom_bar(c, w, h, self.zoom, (0.5, 3.0), t.accent, t.ink, &|c, s, x, y, sz, b, col| text(c, &self.ui_font(sz, b), s, x, y, col), &mut hot); self.hot = hot; }
         // ---- context menu ----
         if let Some((mx, my)) = self.ctx {
             let items = self.ctx_items();
@@ -393,17 +460,15 @@ impl App {
             }
             text(c, &f, "Click or press Esc to close", x0 + 18., y0 + 200., 0x8A9099);
         }
-        // ---- command palette ----
-        if let Some((q, sel)) = self.palette.clone() {
-            let res = cmd::search(&q); let n = res.len().min(9); let pw = 520.; let x0 = (w - pw) / 2.;
-            let mut p = Paint::default(); p.set_color(Color::from_argb(80, 0, 0, 0)); c.draw_rect(Rect::new(0., 0., w, h), &p);
-            rrect(c, Rect::new(x0, 70., x0 + pw, 70. + 44. + n as f32 * 30. + 8.), 10., t.bar2);
-            text(c, &fb, &format!("> {q}"), x0 + 16., 98., t.ink);
-            for (k, cm) in res.iter().take(9).enumerate() {
-                let y0 = 118. + k as f32 * 30.; if k == sel.min(n.saturating_sub(1)) { rrect(c, Rect::new(x0 + 6., y0, x0 + pw - 6., y0 + 28.), 6., t.accent); }
-                let hi = k == sel.min(n.saturating_sub(1)); icon(c, cmd::icon(cm.id), x0 + 16., y0 + 5., 18., if hi { 0xFFFFFF } else { t.ink }); text(c, &f, cm.title, x0 + 44., y0 + 19., if hi { 0xFFFFFF } else { t.ink }); text(c, &f, cm.keys, x0 + pw - 140., y0 + 19., if hi { 0xFFFFFF } else { 0x8A9099 });
-            }
-        }
+        if let Some(ti) = self.symbols { let sets = omnidoc_core::symbols::SETS; let ti = ti.min(sets.len() - 1); let gf = self.ui_font(20., false); /* only symbols the font can draw (no empty boxes) */ let chars: Vec<char> = sets[ti].1.chars().filter(|ch| gf.unichar_to_glyph(*ch as i32) != 0).collect(); let (pw, ph) = (16. * 40. + 24., 76. + ((chars.len() + 15) / 16) as f32 * 40.); let px = ((w - pw) / 2.).max(8.); let py = 120.;
+            rrect(c, Rect::new(px - 1., py - 1., px + pw + 1., py + ph + 1.), 9., 0xD0D3D9); rrect(c, Rect::new(px, py, px + pw, py + ph), 8., 0xFFFFFF);
+            let tf = self.ui_font(12., true); let nf = self.ui_font(12., false); let mut x = px + 12.;
+            for (i, (name, _)) in sets.iter().enumerate() { let tw = nf.measure_str(name, None).0 + 16.; let r = Rect::new(x, py + 10., x + tw, py + 34.); if i == ti { rrect(c, r, 6., t.accent); text(c, &tf, name, x + 8., py + 27., 0xFFFFFF); } else { text(c, &nf, name, x + 8., py + 27., 0x444444); } self.hot.push((r, format!("sym.tab:{i}"))); x += tw + 2.; }
+            for (k, ch) in chars.iter().copied().enumerate() { let (cx, cy) = (px + 12. + (k % 16) as f32 * 40., py + 46. + (k / 16) as f32 * 40.); let r = Rect::new(cx, cy, cx + 38., cy + 38.); let s = ch.to_string();
+                if hit_in(&r, self.mouse) { rrect(c, r, 5., 0xE8EEF9); } let tw = gf.measure_str(&s, None).0; text(c, &gf, &s, cx + (38. - tw) / 2., cy + 27., 0x222222); self.hot.push((r, format!("sym:{s}"))); } }
+        if let Some((_, title, txt)) = &self.prompt { let (bw, bx) = (560., (w - 560.) / 2.); rrect(c, Rect::new(bx - 1., 119., bx + bw + 1., 201.), 9., 0xD0D3D9); rrect(c, Rect::new(bx, 120., bx + bw, 200.), 8., 0xFFFFFF);
+            let (tf, bf) = (self.ui_font(12.5, true), self.ui_font(14., false)); text(c, &tf, title, bx + 16., 146., 0x222222); rrect(c, Rect::new(bx + 14., 156., bx + bw - 14., 184.), 5., 0xF1F3F5); text(c, &bf, &format!("{txt}|"), bx + 22., 176., 0x222222); }
+        { let mut hot = std::mem::take(&mut self.hot); self.chrome.draw_popups(c, w, h, &items(), !self.ribbon, self.mouse, &|c, s, x, y, sz, b, k| text(c, &self.ui_font(sz, b), s, x, y, k), &mut hot); self.hot = hot; }
     }
 }
 
@@ -431,7 +496,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             WindowEvent::CloseRequested => elwt.exit(),
             WindowEvent::ModifiersChanged(m) => app.mods = m.state(),
             WindowEvent::KeyboardInput { event, .. } => { app.key(&event); window.request_redraw() }
-            WindowEvent::Ime(Ime::Commit(s)) => { app.preedit.clear(); app.ed.insert(&s); app.follow = true; window.request_redraw() }
+            WindowEvent::Ime(Ime::Commit(s)) => { app.preedit.clear(); if let Some((q, _)) = app.chrome.palette.as_mut() { q.push_str(&s); } else if let Some((_, _, t)) = app.prompt.as_mut() { t.push_str(&s); } else if !app.manuscript { app.ed.insert(&s); } app.follow = true; window.request_redraw() }
             WindowEvent::Ime(Ime::Preedit(s, _)) => { app.preedit = s; window.request_redraw() }
             WindowEvent::CursorMoved { position, .. } => {
                 let sf = window.scale_factor(); app.mouse = ((position.x / sf) as f32, (position.y / sf) as f32);

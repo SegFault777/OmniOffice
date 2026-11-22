@@ -3,7 +3,8 @@
 //! Formulas: + - * / comparisons, $absolute references, ranges and SUM AVERAGE MIN MAX COUNT COUNTA MEDIAN IF AND OR NOT ABS ROUND
 //! SUMIF COUNTIF CONCAT LEN UPPER LOWER. OMC = stored ZIP: mimetype, manifest.json, sheet.csv, formats.csv, charts.csv.
 use omni_common::zipio;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+pub mod xlsx;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value { Num(f64), Text(String), Err(&'static str) }
@@ -18,11 +19,11 @@ pub fn parse_ref(s: &str) -> Option<(u32, u32)> {
     let col = s[..l].to_ascii_uppercase().bytes().fold(0u32, |a, b| a.saturating_mul(26) + (b - b'A') as u32 + 1) - 1;
     let row: u32 = s[l..].parse().ok()?; if row == 0 { None } else { Some((row - 1, col)) }
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum NumFmt { #[default] General, Fixed2, Percent, Currency, Thousands }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum NumFmt { #[default] General, Fixed2, Percent, Currency, Thousands, Date }
 impl NumFmt {
     pub fn code(self) -> u8 { self as u8 }
-    pub fn from_code(c: u8) -> NumFmt { [NumFmt::General, NumFmt::Fixed2, NumFmt::Percent, NumFmt::Currency, NumFmt::Thousands].get(c as usize).copied().unwrap_or_default() }
+    pub fn from_code(c: u8) -> NumFmt { [NumFmt::General, NumFmt::Fixed2, NumFmt::Percent, NumFmt::Currency, NumFmt::Thousands, NumFmt::Date].get(c as usize).copied().unwrap_or_default() }
 }
 fn group(n: f64, decimals: usize) -> String {
     let s = format!("{:.*}", decimals, n.abs()); let (i, f) = s.split_once('.').map_or((s.as_str(), ""), |(a, b)| (a, b));
@@ -31,10 +32,16 @@ fn group(n: f64, decimals: usize) -> String {
 }
 pub fn format_num(n: f64, f: NumFmt) -> String {
     match f { NumFmt::General => Value::Num(n).show(), NumFmt::Fixed2 => format!("{n:.2}"), NumFmt::Percent => format!("{:.2}%", n * 100.0),
-        NumFmt::Currency => if n < 0.0 { format!("-${}", group(-n, 2)) } else { format!("${}", group(n, 2)) }, NumFmt::Thousands => group(n, if n.fract() == 0.0 { 0 } else { 2 }) }
+        NumFmt::Currency => if n < 0.0 { format!("-${}", group(-n, 2)) } else { format!("${}", group(n, 2)) }, NumFmt::Thousands => group(n, if n.fract() == 0.0 { 0 } else { 2 }), NumFmt::Date => { let (y, m, d) = civil_from_days(n.floor() as i64 - 25569); format!("{y:04}-{m:02}-{d:02}") } }
+}
+/// Civil date (year, month, day) for a day count since 1970-01-01 (Howard Hinnant's algorithm).
+pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468; let era = z.div_euclid(146097); let doe = z.rem_euclid(146097); let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); let mp = (5 * doy + 2) / 153; let d = (doy - (153 * mp + 2) / 5 + 1) as u32; let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + (m <= 2) as i64, m, d)
 }
 /// Cell formatting. `align`: 0 automatic (numbers right, text left), 1 left, 2 center, 3 right.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CellFmt { pub bold: bool, pub align: u8, pub num: NumFmt, pub fill: Option<u32>, pub color: Option<u32> }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ChartKind { #[default] Bar, Line, Pie }
@@ -42,8 +49,19 @@ pub enum ChartKind { #[default] Bar, Line, Pie }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Chart { pub kind: ChartKind, pub range: (u32, u32, u32, u32), pub at: (u32, u32), pub title: String }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CondOp { Gt, Lt, Eq, Contains }
+/// Conditional formatting: cells of `range` (r1, c1, r2, c2) whose value matches get the fill colour.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CondRule { pub range: (u32, u32, u32, u32), pub op: CondOp, pub value: String, pub fill: u32 }
+/// Parse ">100", "<5", "=text" or "~word" (contains) into an operator and operand.
+pub fn parse_cond(s: &str) -> Option<(CondOp, String)> {
+    let s = s.trim(); let (op, rest) = match s.chars().next()? { '>' => (CondOp::Gt, &s[1..]), '<' => (CondOp::Lt, &s[1..]), '=' => (CondOp::Eq, &s[1..]), '~' => (CondOp::Contains, &s[1..]), _ => return None };
+    let rest = rest.trim(); (!rest.is_empty()).then(|| (op, rest.to_string()))
+}
+pub const DEFAULT_COL_W: f32 = 104.;
 #[derive(Default, Clone, Debug)]
-pub struct Sheet { cells: BTreeMap<(u32, u32), String>, fmts: BTreeMap<(u32, u32), CellFmt>, pub charts: Vec<Chart> }
+pub struct Sheet { cells: BTreeMap<(u32, u32), String>, fmts: BTreeMap<(u32, u32), CellFmt>, pub charts: Vec<Chart>, col_w: BTreeMap<u32, f32>, pub hidden: BTreeSet<u32>, pub freeze: (u32, u32), pub cond: Vec<CondRule> }
 impl Sheet {
     pub fn set(&mut self, r: u32, c: u32, raw: &str) { if raw.is_empty() { self.cells.remove(&(r, c)); } else { self.cells.insert((r, c), raw.to_string()); } }
     pub fn raw(&self, r: u32, c: u32) -> &str { self.cells.get(&(r, c)).map_or("", |s| s.as_str()) }
@@ -62,6 +80,60 @@ impl Sheet {
         let mut p = P { s: f.chars().collect(), i: 0, sh: self, seen };
         let v = p.cmp(); p.ws(); let v = if p.i < p.s.len() { Value::Err("#PARSE!") } else { v };
         p.seen.remove(&(r, c)); v
+    }
+    pub fn cells_iter(&self) -> impl Iterator<Item = (&(u32, u32), &String)> { self.cells.iter() }
+    pub fn fmts_iter(&self) -> impl Iterator<Item = (&(u32, u32), &CellFmt)> { self.fmts.iter() }
+    pub fn col_width(&self, c: u32) -> f32 { self.col_w.get(&c).copied().unwrap_or(DEFAULT_COL_W) }
+    pub fn set_col_width(&mut self, c: u32, w: f32) { if (w - DEFAULT_COL_W).abs() < 0.5 { self.col_w.remove(&c); } else { self.col_w.insert(c, w.clamp(24., 800.)); } }
+    pub fn col_widths(&self) -> impl Iterator<Item = (&u32, &f32)> { self.col_w.iter() }
+    /// Width that fits the widest displayed value of the column (CJK characters count double).
+    pub fn autofit(&mut self, c: u32) {
+        let w = self.cells.keys().filter(|k| k.1 == c).map(|k| self.display(k.0, c).chars().map(|ch| if ch.len_utf8() > 1 { 2. } else { 1. }).sum::<f32>()).fold(0f32, f32::max);
+        self.set_col_width(c, (w * 7.5 + 18.).max(48.));
+    }
+    /// Fill for a cell from the conditional formatting rules (first matching rule wins).
+    pub fn cond_fill(&self, r: u32, c: u32) -> Option<u32> {
+        for k in &self.cond {
+            if r < k.range.0.min(k.range.2) || r > k.range.0.max(k.range.2) || c < k.range.1.min(k.range.3) || c > k.range.1.max(k.range.3) { continue; }
+            let v = self.eval(r, c); let hit = match (k.op, &v, k.value.parse::<f64>()) {
+                (CondOp::Gt, Value::Num(n), Ok(x)) => *n > x, (CondOp::Lt, Value::Num(n), Ok(x)) => *n < x, (CondOp::Eq, Value::Num(n), Ok(x)) => *n == x,
+                (CondOp::Eq, v, _) => v.show().to_lowercase() == k.value.to_lowercase(), (CondOp::Contains, v, _) => v.show().to_lowercase().contains(&k.value.to_lowercase()), _ => false };
+            if hit { return Some(k.fill); }
+        }
+        None
+    }
+    /// Hide the rows `first..=last` whose displayed value in column `col` differs from `keep` (AutoFilter by selection).
+    pub fn filter_by(&mut self, col: u32, first: u32, last: u32, keep: &str) -> usize {
+        let before = self.hidden.len(); for r in first..=last { if self.display(r, col).to_lowercase() != keep.to_lowercase() { self.hidden.insert(r); } } self.hidden.len() - before
+    }
+    /// Continue a series down each column of the range: numbers step by the difference of the first two (or 1), text with a trailing number counts up.
+    pub fn fill_series(&mut self, r1: u32, c1: u32, r2: u32, c2: u32) {
+        let (ra, rb) = (r1.min(r2), r1.max(r2));
+        for c in c1.min(c2)..=c1.max(c2) {
+            let first = self.raw(ra, c).to_string();
+            if let Ok(a) = first.trim().parse::<f64>() {
+                let step = self.raw(ra + 1, c).trim().parse::<f64>().map_or(1., |b| b - a); for r in ra + 1..=rb { self.set(r, c, &Value::Num(a + step * (r - ra) as f64).show()); }
+            } else {
+                let digits = first.chars().rev().take_while(|c| c.is_ascii_digit()).count();
+                if digits > 0 && digits < first.len() { let (head, n) = first.split_at(first.len() - digits); if let Ok(n) = n.parse::<u64>() { for r in ra + 1..=rb { self.set(r, c, &format!("{head}{:0w$}", n + (r - ra) as u64, w = digits)); } } }
+                else { for r in ra + 1..=rb { self.set(r, c, &first); } }
+            }
+        }
+    }
+    /// Replace text in the raw contents of all cells; returns the number of cells changed.
+    pub fn find_replace(&mut self, find: &str, with: &str, case_sensitive: bool) -> usize {
+        if find.is_empty() { return 0; } let mut n = 0;
+        let keys: Vec<(u32, u32)> = self.cells.keys().copied().collect();
+        for k in keys {
+            let raw = self.cells[&k].clone(); let new = if case_sensitive { raw.replace(find, with) } else {
+                let (lr, lf) = (raw.to_lowercase(), find.to_lowercase()); if lr.len() != raw.len() { raw.clone() } else { let mut o = String::new(); let mut i = 0; while let Some(p) = lr[i..].find(&lf) { o.push_str(&raw[i..i + p]); o.push_str(with); i += p + lf.len(); } o.push_str(&raw[i..]); o } };
+            if new != raw { self.cells.insert(k, new); n += 1; }
+        }
+        n
+    }
+    /// Evaluated values (not formulas) of a range as tab-separated text, for "paste values".
+    pub fn values_tsv(&self, r1: u32, c1: u32, r2: u32, c2: u32) -> String {
+        let mut o = String::new(); for r in r1.min(r2)..=r1.max(r2) { for c in c1.min(c2)..=c1.max(c2) { if c > c1.min(c2) { o.push('\t'); } o.push_str(&self.eval(r, c).show().replace(['\t', '\n'], " ")); } o.push('\n'); } o
     }
     /// Raw contents of a range as tab-separated text (rows end with \n).
     pub fn range_tsv(&self, r1: u32, c1: u32, r2: u32, c2: u32) -> String {
@@ -130,22 +202,49 @@ impl Sheet {
         if !f.is_empty() || !row.is_empty() { row.push(f); for v in row { sh.set(r, c, &v); c += 1; } }
         sh
     }
-    pub fn to_omc(&self) -> Vec<u8> {
+    fn files(&self, prefix: &str) -> Vec<(String, Vec<u8>)> {
         let hex = |c: Option<u32>| c.map_or("-".to_string(), |c| format!("{c:06X}"));
         let fm: String = self.fmts.iter().map(|((r, c), f)| format!("{r},{c},{},{},{},{},{}\n", f.bold as u8, f.align, f.num.code(), hex(f.fill), hex(f.color))).collect();
         let cs: String = self.charts.iter().map(|k| format!("{},{},{},{},{},{},{},{}\n", k.kind as u8, k.range.0, k.range.1, k.range.2, k.range.3, k.at.0, k.at.1, k.title.replace('\n', " "))).collect();
-        let mut z = zipio::Writer::new(); z.add("mimetype", b"application/vnd.omnioffice.omc+zip");
-        z.add("manifest.json", format!("{{\"omc\":2,\"generator\":\"OmniCel {}\"}}", omni_common::BUILD_ID).as_bytes());
-        z.add("sheet.csv", self.to_csv().as_bytes()); z.add("formats.csv", fm.as_bytes()); z.add("charts.csv", cs.as_bytes()); z.finish()
+        let mut meta = String::new();
+        for (c, w) in &self.col_w { meta.push_str(&format!("colw,{c},{w}\n")); } for r in &self.hidden { meta.push_str(&format!("hidden,{r}\n")); }
+        if self.freeze != (0, 0) { meta.push_str(&format!("freeze,{},{}\n", self.freeze.0, self.freeze.1)); }
+        for k in &self.cond { meta.push_str(&format!("cond,{},{},{},{},{},{:06X},{}\n", k.op as u8, k.range.0, k.range.1, k.range.2, k.range.3, k.fill, k.value)); }
+        vec![(format!("{prefix}sheet.csv"), self.to_csv().into_bytes()), (format!("{prefix}formats.csv"), fm.into_bytes()), (format!("{prefix}charts.csv"), cs.into_bytes()), (format!("{prefix}meta.txt"), meta.into_bytes())]
     }
-    pub fn from_omc(d: &[u8]) -> Result<Sheet, String> {
-        let c = zipio::read(d, "sheet.csv")?.ok_or("OMC: sheet.csv missing")?; let mut s = Sheet::from_csv(&String::from_utf8_lossy(&c));
-        let hex = |t: &str| u32::from_str_radix(t, 16).ok();
-        if let Some(f) = zipio::read(d, "formats.csv").ok().flatten() { for l in String::from_utf8_lossy(&f).lines() { let t: Vec<&str> = l.split(',').collect();
+    fn load_files(prefix: &str, read: &dyn Fn(&str) -> Option<Vec<u8>>) -> Option<Sheet> {
+        let mut s = Sheet::from_csv(&String::from_utf8_lossy(&read(&format!("{prefix}sheet.csv"))?)); let hex = |t: &str| u32::from_str_radix(t, 16).ok();
+        if let Some(f) = read(&format!("{prefix}formats.csv")) { for l in String::from_utf8_lossy(&f).lines() { let t: Vec<&str> = l.split(',').collect();
             if let (Some(r), Some(c)) = (t.first().and_then(|x| x.parse().ok()), t.get(1).and_then(|x| x.parse().ok())) { if t.len() >= 7 { s.fmts.insert((r, c), CellFmt { bold: t[2] == "1", align: t[3].parse().unwrap_or(0), num: NumFmt::from_code(t[4].parse().unwrap_or(0)), fill: hex(t[5]), color: hex(t[6]) }); } } } }
-        if let Some(f) = zipio::read(d, "charts.csv").ok().flatten() { for l in String::from_utf8_lossy(&f).lines() { let t: Vec<&str> = l.splitn(8, ',').collect(); let n = |i: usize| t.get(i).and_then(|x| x.parse::<u32>().ok());
+        if let Some(f) = read(&format!("{prefix}charts.csv")) { for l in String::from_utf8_lossy(&f).lines() { let t: Vec<&str> = l.splitn(8, ',').collect(); let n = |i: usize| t.get(i).and_then(|x| x.parse::<u32>().ok());
             if let (Some(k), Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) = (n(0), n(1), n(2), n(3), n(4), n(5), n(6)) { s.charts.push(Chart { kind: [ChartKind::Bar, ChartKind::Line, ChartKind::Pie].get(k as usize).copied().unwrap_or_default(), range: (a, b, c, d), at: (e, f), title: t.get(7).unwrap_or(&"").to_string() }); } } }
-        Ok(s)
+        if let Some(f) = read(&format!("{prefix}meta.txt")) { for l in String::from_utf8_lossy(&f).lines() { let t: Vec<&str> = l.splitn(8, ',').collect(); let n = |i: usize| t.get(i).and_then(|x| x.parse::<u32>().ok());
+            match t[0] { "colw" => if let (Some(c), Some(w)) = (n(1), t.get(2).and_then(|x| x.parse::<f32>().ok())) { s.col_w.insert(c, w); }, "hidden" => if let Some(r) = n(1) { s.hidden.insert(r); },
+                "freeze" => if let (Some(r), Some(c)) = (n(1), n(2)) { s.freeze = (r, c); },
+                "cond" => if let (Some(o), Some(a), Some(b), Some(c), Some(d)) = (n(1), n(2), n(3), n(4), n(5)) { if let Some(fill) = t.get(6).and_then(|x| hex(x)) { s.cond.push(CondRule { range: (a, b, c, d), op: [CondOp::Gt, CondOp::Lt, CondOp::Eq, CondOp::Contains].get(o as usize).copied().unwrap_or(CondOp::Eq), value: t.get(7).unwrap_or(&"").to_string(), fill }); } },
+                _ => {} } } }
+        Some(s)
+    }
+    pub fn to_omc(&self) -> Vec<u8> { Workbook { sheets: vec![("Sheet1".into(), self.clone())] }.to_omc() }
+    pub fn from_omc(d: &[u8]) -> Result<Sheet, String> { Ok(Workbook::from_omc(d)?.sheets.into_iter().next().map(|s| s.1).unwrap_or_default()) }
+}
+/// Several named sheets. OMC stores the first sheet in the root (readable by older versions), further sheets under `sheets/N/`.
+#[derive(Clone, Debug)]
+pub struct Workbook { pub sheets: Vec<(String, Sheet)> }
+impl Default for Workbook { fn default() -> Self { Workbook { sheets: vec![("Sheet1".into(), Sheet::default())] } } }
+impl Workbook {
+    pub fn to_omc(&self) -> Vec<u8> {
+        let mut z = zipio::Writer::new(); z.add("mimetype", b"application/vnd.omnioffice.omc+zip");
+        z.add("manifest.json", format!("{{\"omc\":3,\"generator\":\"OmniCel {}\"}}", omni_common::BUILD_ID).as_bytes());
+        z.add("book.txt", self.sheets.iter().map(|s| s.0.replace('\n', " ")).collect::<Vec<_>>().join("\n").as_bytes());
+        for (i, (_, sh)) in self.sheets.iter().enumerate() { for (n, b) in sh.files(&if i == 0 { String::new() } else { format!("sheets/{i}/") }) { z.add(&n, &b); } }
+        z.finish()
+    }
+    pub fn from_omc(d: &[u8]) -> Result<Workbook, String> {
+        let read = |n: &str| zipio::read(d, n).ok().flatten();
+        let names: Vec<String> = read("book.txt").map(|b| String::from_utf8_lossy(&b).lines().map(String::from).collect()).unwrap_or_else(|| vec!["Sheet1".into()]);
+        let mut sheets = vec![]; for (i, n) in names.iter().enumerate() { if let Some(s) = Sheet::load_files(&if i == 0 { String::new() } else { format!("sheets/{i}/") }, &read) { sheets.push((n.clone(), s)); } }
+        if sheets.is_empty() { return Err("OMC: sheet.csv missing".into()); } Ok(Workbook { sheets })
     }
 }
 /// Shift the relative references of a formula by (dr, dc) rows/columns; $A$1 style references stay put.

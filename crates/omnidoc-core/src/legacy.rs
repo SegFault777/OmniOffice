@@ -56,7 +56,7 @@ pub fn text_to_doc(text: &str) -> Doc {
         }
     }
     if !cur.is_empty() || paras.is_empty() { paras.push(Para::plain(&cur)); }
-    Doc { paras }
+    Doc { paras, ..Default::default() }
 }
 
 /// HWP 5.x: FileHeader flags, BodyText/SectionN streams (raw deflate when compressed), record stream -> paragraph text.
@@ -74,7 +74,7 @@ pub fn read_hwp(d: &[u8]) -> Result<Doc, String> {
         records(&s, &mut paras);
     }
     if paras.is_empty() { return Err("HWP: no body text found".into()); }
-    Ok(Doc { paras })
+    Ok(Doc { paras, ..Default::default() })
 }
 fn records(b: &[u8], out: &mut Vec<Para>) {
     let (mut i, mut cur) = (0usize, None::<String>);

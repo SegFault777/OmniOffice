@@ -38,10 +38,10 @@ pub fn load(ext: &str, d: &[u8]) -> Result<Doc, String> {
             let mut all = vec![];
             for i in 0..100 { match zipio::read(d, &format!("Contents/section{i}.xml"))? { Some(x) => all.extend(xml_paras(&String::from_utf8_lossy(&x), "p", "t")), None => break } }
             if all.is_empty() { return Err("HWPX: no sections found".into()); }
-            Ok(Doc { paras: all })
+            Ok(Doc { paras: all, ..Default::default() })
         }
-        "hml" => Ok(Doc { paras: xml_paras(&text(), "P", "CHAR") }),
-        "abw" => Ok(Doc { paras: xml_paras(&text(), "p", "") }),
+        "hml" => Ok(Doc { paras: xml_paras(&text(), "P", "CHAR"), ..Default::default() }),
+        "abw" => Ok(Doc { paras: xml_paras(&text(), "p", ""), ..Default::default() }),
         _ => Err(format!("No reader for .{e} yet (see docs/project/roadmap.md)")),
     }
 }
@@ -68,8 +68,19 @@ pub fn save(ext: &str, doc: &Doc) -> Result<Vec<u8>, String> {
 // ---------- Markdown / OMD (OMD adds {c} {r} {j} alignment prefixes, <span s= c=> and media/ images) ----------
 type Media<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
 #[derive(Clone, Default)]
-struct F { b: bool, i: bool, u: bool, s: bool, size: Option<u8>, color: Option<u32> }
-fn push_run(runs: &mut Vec<Run>, cur: &mut String, f: &F) { if !cur.is_empty() { runs.push(Run { text: std::mem::take(cur), bold: f.b, italic: f.i, underline: f.u, strike: f.s, size: f.size, color: f.color }); } }
+struct F { b: bool, i: bool, u: bool, s: bool, size: Option<u8>, color: Option<u32>, link: Option<String>, spacing: Option<i8> }
+fn push_run(runs: &mut Vec<Run>, cur: &mut String, f: &F) { if !cur.is_empty() { runs.push(Run { text: std::mem::take(cur), bold: f.b, italic: f.i, underline: f.u, strike: f.s, size: f.size, color: f.color, link: f.link.clone(), spacing: f.spacing }); } }
+/// Finds `[text](url)` starting at `k` (an unescaped '['); returns (text, url, index after ')').
+fn link_at(ch: &[char], k: usize) -> Option<(String, String, usize)> {
+    let (mut depth, mut j) = (0, k);
+    while j < ch.len() { match ch[j] { '\\' => j += 1, '[' => depth += 1, ']' => { depth -= 1; if depth == 0 { break; } } _ => {} } j += 1; }
+    if j + 1 >= ch.len() || ch[j] != ']' || ch[j + 1] != '(' { return None; }
+    let close = ch[j + 2..].iter().position(|c| *c == ')')? + j + 2;
+    // the writer escapes '%', ' ' and ')' in addresses
+    let url: String = ch[j + 2..close].iter().collect::<String>().replace("%20", " ").replace("%29", ")").replace("%25", "%");
+    if url.is_empty() || ch[j + 2..close].iter().any(|c| c.is_whitespace()) { return None; }
+    Some((ch[k + 1..j].iter().collect(), url, close + 1))
+}
 fn inline(s: &str) -> Vec<Run> {
     let ch: Vec<char> = s.chars().collect();
     let (mut runs, mut cur, mut f, mut k) = (vec![], String::new(), F::default(), 0);
@@ -83,10 +94,15 @@ fn inline(s: &str) -> Vec<Run> {
         else if at(k, "<span ") {
             push_run(&mut runs, &mut cur, &f); let end = ch[k..].iter().position(|c| *c == '>').map_or(ch.len() - 1, |p| k + p);
             for part in ch[k + 6..end].iter().collect::<String>().split_whitespace() {
-                if let Some(v) = part.strip_prefix("s=") { f.size = v.trim_matches('"').parse().ok(); } else if let Some(v) = part.strip_prefix("c=") { f.color = u32::from_str_radix(v.trim_matches('"'), 16).ok(); } }
+                if let Some(v) = part.strip_prefix("s=") { f.size = v.trim_matches('"').parse().ok(); } else if let Some(v) = part.strip_prefix("c=") { f.color = u32::from_str_radix(v.trim_matches('"'), 16).ok(); } else if let Some(v) = part.strip_prefix("t=") { f.spacing = v.trim_matches('"').parse().ok(); } }
             k = end + 1;
         }
-        else if at(k, "</span>") { push_run(&mut runs, &mut cur, &f); f.size = None; f.color = None; k += 7 }
+        else if at(k, "</span>") { push_run(&mut runs, &mut cur, &f); f.size = None; f.color = None; f.spacing = None; k += 7 }
+        else if ch[k] == '[' && link_at(&ch, k).is_some() {
+            // [text](url): the text keeps its own formatting, every run of it gets the link target
+            let (inner, url, end) = link_at(&ch, k).unwrap(); push_run(&mut runs, &mut cur, &f);
+            for mut r in inline(&inner) { r.link = Some(url.clone()); runs.push(r); } k = end;
+        }
         else if ch[k] == '\\' && k + 1 < ch.len() { cur.push(ch[k + 1]); k += 2 }
         else { cur.push(ch[k]); k += 1 }
     }
@@ -99,12 +115,18 @@ fn split_cells(line: &str) -> Vec<String> {
     out.push(cur.trim().to_string()); out
 }
 fn read_md(s: &str, omd: bool, media: Option<Media>) -> Doc {
-    let mut paras = vec![];
+    let mut paras = vec![]; let (mut header, mut footer, mut page) = (String::new(), String::new(), Page::A4);
     let src = s.replace("\r\n", "\n"); let lines: Vec<&str> = src.lines().collect();
     for line in lines {
         if line.trim().is_empty() { continue; }
-        let mut l = line; let mut align = Align::Left;
-        if omd { for (t, a) in [("{c}", Align::Center), ("{r}", Align::Right), ("{j}", Align::Justify)] { if let Some(x) = l.strip_prefix(t) { l = x; align = a; } } }
+        if omd { if let Some(d) = line.trim().strip_prefix("<!-- ").and_then(|x| x.strip_suffix(" -->")) {
+            if let Some(v) = d.strip_prefix("header: ") { header = v.to_string(); continue; } if let Some(v) = d.strip_prefix("footer: ") { footer = v.to_string(); continue; }
+            if let Some(v) = d.strip_prefix("page: ") { let n: Vec<u16> = v.split(|c: char| c == 'x' || c.is_whitespace()).filter_map(|x| x.parse().ok()).collect(); if n.len() == 3 && n[0] > 0 && n[1] > 0 { page = Page { w_mm: n[0], h_mm: n[1], margin_mm: n[2] }; } continue; } } }
+        let mut l = line; let mut align = Align::Left; let mut spacing = None;
+        if omd { loop {
+            if let Some((t, a)) = [("{c}", Align::Center), ("{r}", Align::Right), ("{j}", Align::Justify)].into_iter().find(|(t, _)| l.starts_with(t)) { l = &l[t.len()..]; align = a; continue; }
+            if let Some(rest) = l.strip_prefix("{s") { if let Some((n, tail)) = rest.split_once('}') { if let Ok(v) = n.parse::<u16>() { spacing = Some(v.clamp(50, 500)); l = tail; continue; } } }
+            break; } }
         let tl = l.trim();
         if tl.len() > 1 && tl.starts_with('|') && tl.ends_with('|') {
             let cells = split_cells(tl);
@@ -125,24 +147,26 @@ fn read_md(s: &str, omd: bool, media: Option<Media>) -> Doc {
         let (style, body) = if let Some(x) = l.strip_prefix("### ") { (Style::H3, x) } else if let Some(x) = l.strip_prefix("## ") { (Style::H2, x) }
             else if let Some(x) = l.strip_prefix("# ") { (Style::H1, x) } else if let Some(x) = l.strip_prefix("% ") { (Style::Title, x) }
             else if let Some(x) = l.strip_prefix("> ") { (Style::Quote, x) } else if let Some(x) = l.strip_prefix("    ") { (Style::Code, x) } else { (Style::Normal, l) };
-        let mut p = Para { style, align, runs: inline(body), ..Default::default() }; p.normalize(); paras.push(p);
+        let mut p = Para { style, align, spacing, runs: inline(body), ..Default::default() }; p.normalize(); paras.push(p);
     }
     if paras.is_empty() { paras.push(Para::default()); }
-    Doc { paras }
+    Doc { paras, header, footer, page }
 }
 fn runs_md(runs: &[Run], omd: bool, cell: bool) -> String {
     let mut o = String::new();
     for r in runs {
-        let mut t = r.text.replace('\\', "\\\\").replace('*', "\\*").replace('~', "\\~").replace('<', "\\<"); if cell { t = t.replace('|', "\\|"); }
+        let mut t = r.text.replace('\\', "\\\\").replace('*', "\\*").replace('~', "\\~").replace('<', "\\<").replace('[', "\\["); if cell { t = t.replace('|', "\\|"); }
         // Plain Markdown needs whitespace outside the markers; OMD keeps runs exact.
         let (core, lead, trail) = if omd { (t.as_str(), "", "") } else { (t.trim(), &t[..t.len() - t.trim_start().len()], &t[t.trim_end().len()..]) };
         o.push_str(lead);
         if !core.is_empty() {
-            let span = omd && (r.size.is_some() || r.color.is_some());
-            if span { o.push_str("<span"); if let Some(s) = r.size { o.push_str(&format!(" s={s}")); } if let Some(c) = r.color { o.push_str(&format!(" c={c:06X}")); } o.push('>'); }
+            let span = omd && (r.size.is_some() || r.color.is_some() || r.spacing.is_some());
+            if span { o.push_str("<span"); if let Some(s) = r.size { o.push_str(&format!(" s={s}")); } if let Some(c) = r.color { o.push_str(&format!(" c={c:06X}")); } if let Some(t) = r.spacing { o.push_str(&format!(" t={t}")); } o.push('>'); }
+            if r.link.is_some() { o.push('['); }
             if r.underline { o.push_str("<u>"); } if r.bold { o.push_str("**"); } if r.strike { o.push_str("~~"); } if r.italic { o.push('*'); }
             o.push_str(core);
             if r.italic { o.push('*'); } if r.strike { o.push_str("~~"); } if r.bold { o.push_str("**"); } if r.underline { o.push_str("</u>"); }
+            if let Some(u) = &r.link { o.push_str(&format!("]({})", u.replace('%', "%25").replace(' ', "%20").replace(')', "%29"))); }
             if span { o.push_str("</span>"); }
         }
         o.push_str(if core.is_empty() { "" } else { trail });
@@ -153,8 +177,14 @@ fn runs_md(runs: &[Run], omd: bool, cell: bool) -> String {
 fn write_md(d: &Doc, omd: bool) -> (String, Vec<(String, std::sync::Arc<Vec<u8>>)>) {
     let (mut o, mut media) = (String::new(), vec![]);
     let mut prev_table = false;
+    if omd {
+        if d.page != Page::A4 { o.push_str(&format!("<!-- page: {}x{} {} -->\n", d.page.w_mm, d.page.h_mm, d.page.margin_mm)); }
+        if !d.header.is_empty() { o.push_str(&format!("<!-- header: {} -->\n", d.header.replace('\n', " ").replace("-->", "-- >"))); }
+        if !d.footer.is_empty() { o.push_str(&format!("<!-- footer: {} -->\n", d.footer.replace('\n', " ").replace("-->", "-- >"))); }
+        if o.len() > 0 { o.push('\n'); }
+    }
     for p in &d.paras {
-        if omd { o.push_str(match p.align { Align::Center => "{c}", Align::Right => "{r}", Align::Justify => "{j}", _ => "" }); }
+        if omd { o.push_str(match p.align { Align::Center => "{c}", Align::Right => "{r}", Align::Justify => "{j}", _ => "" }); if let Some(s) = p.spacing { o.push_str(&format!("{{s{s}}}")); } }
         if p.table {
             let cells = p.cells(); o.push('|'); for c in &cells { o.push(' '); o.push_str(&runs_md(c, omd, true)); o.push_str(" |"); } o.push('\n');
             if !prev_table { o.push('|'); for _ in &cells { o.push_str("---|"); } o.push('\n'); }
@@ -211,7 +241,7 @@ fn read_rtf(b: &[u8]) -> Doc {
         }
     }
     flush!(); cur.normalize(); if !cur.runs.is_empty() || paras.is_empty() { paras.push(cur); }
-    Doc { paras }
+    Doc { paras, ..Default::default() }
 }
 fn write_rtf(d: &Doc) -> String {
     let mut o = String::from("{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Arial;}}\n");
@@ -256,7 +286,7 @@ fn read_odf(d: &[u8]) -> Result<Doc, String> {
             _ => {} },
         Ev::Text(t) => if inp { let f = *fs.last().unwrap(); p.runs.push(Run { text: t, bold: f.0, italic: f.1, underline: f.2, ..Default::default() }); } } }
     if paras.is_empty() { paras.push(Para::default()); }
-    Ok(Doc { paras })
+    Ok(Doc { paras, ..Default::default() })
 }
 fn write_odt(d: &Doc) -> Vec<u8> {
     let mut st = String::new();

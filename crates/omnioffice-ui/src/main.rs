@@ -16,7 +16,7 @@ fn launch(bin: &str, arg: Option<&str>) -> Result<(), String> {
 }
 /// Which application handles a file extension.
 fn app_for(path: &str) -> &'static str {
-    match path.rsplit('.').next().unwrap_or("").to_lowercase().as_str() { "omc" | "csv" => "omnicel", "oms" => "omnishow", _ => "omnidoc" }
+    match path.rsplit('.').next().unwrap_or("").to_lowercase().as_str() { "omc" | "csv" | "xlsx" | "xlsm" => "omnicel", "oms" | "pptx" => "omnishow", _ => "omnidoc" }
 }
 impl App for Launcher {
     fn title(&self) -> String { format!("OmniOffice {}", omni_common_id()) }
@@ -47,4 +47,4 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     run(Launcher { mouse: (0., 0.), toast: String::new(), cards: vec![], quit: false }, "OmniOffice")
 }
 #[cfg(test)]
-mod tests { #[test] fn routing() { assert_eq!(super::app_for("a.OMC"), "omnicel"); assert_eq!(super::app_for("b.oms"), "omnishow"); assert_eq!(super::app_for("c.hwpx"), "omnidoc"); } }
+mod tests { #[test] fn routing() { assert_eq!(super::app_for("a.OMC"), "omnicel"); assert_eq!(super::app_for("b.oms"), "omnishow"); assert_eq!(super::app_for("c.hwpx"), "omnidoc"); assert_eq!(super::app_for("d.XLSX"), "omnicel"); assert_eq!(super::app_for("e.pptx"), "omnishow"); } }

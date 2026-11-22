@@ -14,5 +14,6 @@ The id is the constant `BUILD_ID` in `crates/omni-common/src/lib.rs`, shown in w
 manifests. Cargo needs semver, so each build id also has a fixed crate version (table above); `Cargo.toml` and `BUILD_ID` must be bumped together.
 | 202646e | 0.4.0 | PowerPoint-style OmniShow ribbon, DOCX/DOC compatibility, HWP import, OmniCel clipboard/undo, page guides |
 | 202647a | 0.5.0 | OmniDoc tables/pictures/formatting/spell check, OmniShow pictures/presenter view/PNG export, OmniCel formats/charts/ribbon |
+| 202647b | 0.6.0 | XLSX/PPTX open and save, OmniCel sheets, OmniShow AutoShapes, OmniDoc hyperlinks/TOC/spacing/header-footer/page setup/manuscript layout, one shared title bar, quick access toolbar and command palette in all three apps |
 
 Note: 0.5.0 was first labelled 202646f by mistake. It was finished on Monday 16 November 2026, which is ISO week 47, so its build id is **202647a** (the next build of week 47 is 202647b).
