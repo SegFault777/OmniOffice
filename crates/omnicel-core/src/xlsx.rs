@@ -6,7 +6,7 @@ use crate::*;
 use omni_common::xml::{self, attr, esc, Ev};
 use std::collections::HashMap;
 
-fn numfmt_id(n: NumFmt) -> u32 { match n { NumFmt::General => 0, NumFmt::Fixed2 => 2, NumFmt::Percent => 10, NumFmt::Currency => 164, NumFmt::Thousands => 4, NumFmt::Date => 14 } }
+fn numfmt_id(n: NumFmt) -> u32 { match n { NumFmt::General => 0, NumFmt::Fixed2 => 2, NumFmt::Percent => 10, NumFmt::Currency => 164, NumFmt::Thousands => 4, NumFmt::Date => 14, NumFmt::Won => 166 } }
 fn rgb(v: &str) -> Option<u32> { u32::from_str_radix(v.get(v.len().saturating_sub(6)..)?, 16).ok() }
 
 pub fn write(book: &Workbook) -> Vec<u8> {
@@ -36,9 +36,9 @@ pub fn write(book: &Workbook) -> Vec<u8> {
         let widths: Vec<(&u32, &f32)> = sh.col_widths().collect();
         if !widths.is_empty() { x.push_str("<cols>"); for (c, w) in widths { x.push_str(&format!("<col min=\"{0}\" max=\"{0}\" width=\"{1:.2}\" customWidth=\"1\"/>", c + 1, ((w - 5.) / 7.).max(1.))); } x.push_str("</cols>"); }
         x.push_str("<sheetData>"); for (r, cells) in rows { x.push_str(&format!("<row r=\"{}\"{}>{}</row>", r + 1, if sh.hidden.contains(&r) { " hidden=\"1\"" } else { "" }, cells)); }
-        x.push_str("</sheetData></worksheet>"); sheets_xml.push(x);
+        x.push_str("</sheetData>"); if !sh.merges().is_empty() { x.push_str(&format!("<mergeCells count=\"{}\">", sh.merges().len())); for m in sh.merges() { x.push_str(&format!("<mergeCell ref=\"{}{}:{}{}\"/>", col_name(m.1), m.0 + 1, col_name(m.3), m.2 + 1)); } x.push_str("</mergeCells>"); } x.push_str("</worksheet>"); sheets_xml.push(x);
     }
-    let mut st = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><numFmts count=\"1\"><numFmt numFmtId=\"164\" formatCode=\"&quot;$&quot;#,##0.00\"/></numFmts>");
+    let mut st = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><numFmts count=\"2\"><numFmt numFmtId=\"164\" formatCode=\"&quot;$&quot;#,##0.00\"/><numFmt numFmtId=\"166\" formatCode=\"&quot;â©&quot;#,##0\"/></numFmts>");
     st.push_str(&format!("<fonts count=\"{}\">", fonts.len())); for (b, c) in &fonts { st.push_str(&format!("<font>{}<sz val=\"11\"/>{}<name val=\"Calibri\"/></font>", if *b { "<b/>" } else { "" }, c.map_or(String::new(), |c| format!("<color rgb=\"FF{c:06X}\"/>")))); } st.push_str("</fonts>");
     st.push_str(&format!("<fills count=\"{}\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill>", fills.len() + 2)); for c in &fills { st.push_str(&format!("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF{c:06X}\"/><bgColor indexed=\"64\"/></patternFill></fill>")); } st.push_str("</fills>");
     st.push_str("<borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>");
@@ -67,10 +67,10 @@ pub fn write(book: &Workbook) -> Vec<u8> {
     z.finish()
 }
 
-fn num_from(id: u32, code: Option<&String>) -> NumFmt {
+pub(crate) fn num_from(id: u32, code: Option<&String>) -> NumFmt {
     match id { 0 => return NumFmt::General, 2 => return NumFmt::Fixed2, 3 | 4 => return NumFmt::Thousands, 9 | 10 => return NumFmt::Percent, 5..=8 | 37..=44 => return NumFmt::Currency, 14..=17 | 22 | 45..=47 => return NumFmt::Date, _ => {} }
     let c = code.map(|c| c.to_lowercase()).unwrap_or_default();
-    if c.contains('y') || (c.contains('d') && c.contains('m')) { NumFmt::Date } else if c.contains('%') { NumFmt::Percent } else if c.contains(['$', '€', '¥', '₩', '£']) { NumFmt::Currency }
+    if c.contains('y') || (c.contains('d') && c.contains('m')) { NumFmt::Date } else if c.contains('%') { NumFmt::Percent } else if c.contains('₩') { NumFmt::Won } else if c.contains(['$', '€', '¥', '£']) { NumFmt::Currency }
     else if c.contains("#,##0") { NumFmt::Thousands } else if c.contains("0.00") { NumFmt::Fixed2 } else { NumFmt::General }
 }
 fn parse_styles(x: &str) -> Vec<CellFmt> {
@@ -107,6 +107,7 @@ fn parse_sheet(x: &str, sst: &[String], xfs: &[CellFmt]) -> Sheet {
             "row" => if matches!(attr(&a, "hidden"), Some("1") | Some("true")) { if let Some(r) = attr(&a, "r").and_then(|r| r.parse::<u32>().ok()) { s.hidden.insert(r - 1); } },
             "col" => { let (mn, mx, w) = (attr(&a, "min").and_then(|v| v.parse::<u32>().ok()), attr(&a, "max").and_then(|v| v.parse::<u32>().ok()), attr(&a, "width").and_then(|v| v.parse::<f32>().ok()));
                 if let (Some(mn), Some(mx), Some(w)) = (mn, mx, w) { for k in mn..=mx.min(mn + 200) { s.set_col_width(k - 1, w * 7. + 5.); } } }
+            "mergeCell" => if let Some((a1, b1)) = attr(&a, "ref").and_then(|r| r.split_once(':')) { if let (Some(p), Some(q)) = (parse_ref(a1), parse_ref(b1)) { let mut m = s.merges().to_vec(); m.push((p.0, p.1, q.0, q.1)); s.set_merges(m); } },
             "pane" => if attr(&a, "state") == Some("frozen") { s.freeze = (attr(&a, "ySplit").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.) as u32, attr(&a, "xSplit").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.) as u32); },
             _ => {} },
         Ev::Text(tx) => { if in_v { v.push_str(&tx); } else if in_f { f.push_str(&tx); } else if in_t { v.push_str(&tx); } }
@@ -159,7 +160,7 @@ mod tests { use super::*;
         z.add("xl/worksheets/sheet1.xml", b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" t=\"s\"><v>1</v></c><c r=\"C1\" s=\"1\"><v>1234.5</v></c><c r=\"D1\" s=\"2\"><v>0.25</v></c></row><row r=\"2\"><c r=\"A2\"><v>2</v></c><c r=\"B2\"><f t=\"shared\" ref=\"B2:B4\" si=\"0\">A2*2+_xlfn.LEN(\"x\")</f><v>0</v></c><c r=\"C2\" t=\"inlineStr\"><is><t>inline</t></is></c><c r=\"D2\" t=\"b\"><v>1</v></c></row><row r=\"3\"><c r=\"A3\"><v>3</v></c><c r=\"B3\"><f t=\"shared\" si=\"0\"/><v>0</v></c></row></sheetData></worksheet>");
         let w = read(&z.finish()).unwrap(); let s = &w.sheets[0].1;
         assert_eq!((s.raw(0, 0), s.raw(0, 1), s.raw(1, 1), s.raw(2, 1), s.raw(1, 2), s.raw(1, 3)), ("Name", "Rich", "=A2*2+LEN(\"x\")", "=A3*2+LEN(\"x\")", "inline", "1"));
-        assert_eq!(s.fmt(0, 2), CellFmt { bold: true, align: 3, num: NumFmt::Currency, fill: Some(0xFFFF00), color: Some(0x112233) }); assert_eq!(s.display(0, 3), "25.00%"); assert_eq!(s.display(0, 2), "$1,234.50");
+        assert_eq!(s.fmt(0, 2), CellFmt { bold: true, align: 3, num: NumFmt::Won, fill: Some(0xFFFF00), color: Some(0x112233) }); assert_eq!(s.display(0, 3), "25.00%"); assert_eq!(s.display(0, 2), "₩1,235"); // a format with the won sign is the won format (whole won)
         assert_eq!(s.eval(2, 1), Value::Num(7.)); assert!(read(b"nope").is_err());
     }
 }

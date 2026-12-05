@@ -1,3 +1,5 @@
+<p align="right"><img src="../../assets/logo/OmniOfficeWord.png" alt="OmniOffice" width="120"></p>
+
 # Versioning
 
 Build ids are `<year><ISO week number><letter>`: year 2026, week 46, letters `a`, `b`, `c`... in order of
@@ -15,5 +17,9 @@ manifests. Cargo needs semver, so each build id also has a fixed crate version (
 | 202646e | 0.4.0 | PowerPoint-style OmniShow ribbon, DOCX/DOC compatibility, HWP import, OmniCel clipboard/undo, page guides |
 | 202647a | 0.5.0 | OmniDoc tables/pictures/formatting/spell check, OmniShow pictures/presenter view/PNG export, OmniCel formats/charts/ribbon |
 | 202647b | 0.6.0 | XLSX/PPTX open and save, OmniCel sheets, OmniShow AutoShapes, OmniDoc hyperlinks/TOC/spacing/header-footer/page setup/manuscript layout, one shared title bar, quick access toolbar and command palette in all three apps |
+| 202648a | 0.7.0 | XLS and PPT (read), ODS/ODP, Hancom .cell/.show and WPS .et/.dps (by content), PDF/WRI/UOF/Pages/WPS text readers for OmniDoc, damaged-file hardening (fuzz tests), save dialogs start with "Documents" |
+| 202649a | 0.8.0 | OmniCel row/column insert-delete, merge, notes, multi-key sort, remove duplicates, text to columns, goal seek, format as table, Won/Korean date formats, XLS formula saving; OmniDoc DOC (Word 97-2003) saving, header/footer on every page with real pagination, superscript/subscript, highlight, font name, paragraph spacing, page break, document properties, fit width/page, Korean date/time insert; PDF export (OmniDoc, OmniShow); OmniShow hide slide, align/distribute, footer/date; launcher pinned and recent files; OmniOffice logos; ODS formula namespace fix |
+
+Note: 202649a was first labelled 202648b while it was in progress; it is finished in ISO week 49 (the crate version 0.8.0 is still to be confirmed).
 
 Note: 0.5.0 was first labelled 202646f by mistake. It was finished on Monday 16 November 2026, which is ISO week 47, so its build id is **202647a** (the next build of week 47 is 202647b).

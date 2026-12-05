@@ -1,3 +1,5 @@
+<p align="right"><img src="../../assets/logo/OmniOfficeWord.png" alt="OmniOffice" width="120"></p>
+
 # UI design
 
 Reference screenshots and research: Word (classic ribbon and 365 "Simplified" look), LibreOffice Writer

@@ -34,8 +34,8 @@ impl Chrome {
     pub fn open_palette(&mut self) { self.palette = Some((String::new(), 0)); }
     /// Title bar: app name, quick access toolbar, "<file> • Saved/Unsaved", command search box on the right.
     pub fn draw_title(&self, c: &Canvas, w: f32, app: &str, name: &str, dirty: bool, items: &[Item], enabled: &dyn Fn(&str) -> bool, hover: (f32, f32), txt: Txt, hot: &mut Vec<(Rect, String)>) {
-        fill(c, Rect::new(0., 0., w, TITLE_H), self.accent); txt(c, app, 12., 23., 13., true, 0xFFFFFF);
-        let (hov, dim) = (mix(self.accent, 0x000000, 0.18), mix(self.accent, 0xFFFFFF, 0.55)); let mut x = 100.;
+        fill(c, Rect::new(0., 0., w, TITLE_H), self.accent); crate::logo::draw(c, crate::logo::Logo::for_app(app), Rect::new(8., 7., 30., 29.)); txt(c, app, 36., 23., 13., true, 0xFFFFFF);
+        let (hov, dim) = (mix(self.accent, 0x000000, 0.18), mix(self.accent, 0xFFFFFF, 0.55)); let mut x = 126.;
         for id in &self.qat { let Some(it) = items.iter().find(|i| i.id == id) else { continue }; let r = Rect::new(x, 5., x + 28., 31.); let en = enabled(id);
             if en && inside(&r, hover) { rrect(c, r, 6., hov); } icon(c, it.icon, x + 3., 7., 22., if en { 0xFFFFFF } else { dim }); if en { hot.push((r, id.clone())); } x += 30.; }
         let dd = Rect::new(x, 5., x + 22., 31.); icon(c, "dropdown", x, 8., 22., 0xFFFFFF); hot.push((dd, "qat.menu".into())); x += 34.;

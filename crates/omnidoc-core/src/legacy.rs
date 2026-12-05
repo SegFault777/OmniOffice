@@ -5,7 +5,7 @@ use crate::model::*;
 use crate::zipio;
 
 const CP1252: [char; 32] = ['€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8D}', 'Ž', '\u{8F}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9D}', 'ž', 'Ÿ'];
-fn cp1252(b: u8) -> char { if (0x80..0xA0).contains(&b) { CP1252[(b - 0x80) as usize] } else { b as char } }
+pub(crate) fn cp1252(b: u8) -> char { if (0x80..0xA0).contains(&b) { CP1252[(b - 0x80) as usize] } else { b as char } }
 fn u16le(b: &[u8], o: usize) -> usize { b.get(o..o + 2).map_or(0, |x| x[0] as usize | (x[1] as usize) << 8) }
 fn u32le(b: &[u8], o: usize) -> usize { b.get(o..o + 4).map_or(0, |x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]) as usize) }
 
@@ -25,10 +25,10 @@ pub fn read_doc(d: &[u8]) -> Result<Doc, String> {
             if clx.get(i) != Some(&2) { return Err("DOC: piece table missing".into()); }
             let plc = clx.get(i + 5..i + 5 + u32le(clx, i + 1)).ok_or("DOC: bad piece table")?; let n = plc.len().saturating_sub(4) / 12;
             for k in 0..n {
-                let (cp0, cp1) = (u32le(plc, k * 4), u32le(plc, (k + 1) * 4)); if cp0 >= ccp { break; } let len = cp1.min(ccp) - cp0;
+                let (cp0, cp1) = (u32le(plc, k * 4), u32le(plc, (k + 1) * 4)); if cp0 >= ccp { break; } let len = cp1.min(ccp).saturating_sub(cp0); // pieces from a damaged file may be out of order
                 let fcv = u32le(plc, 4 * (n + 1) + k * 8 + 2);
                 if fcv & 0x4000_0000 != 0 { let o = (fcv & 0x3FFF_FFFF) / 2; text.extend(wd.get(o..o + len).ok_or("DOC: bad text range")?.iter().map(|&b| cp1252(b))); }
-                else { let u: Vec<u16> = (0..len).map(|j| u16le(&wd, fcv + 2 * j) as u16).collect(); text.extend(char::decode_utf16(u).map(|r| r.unwrap_or('?'))); }
+                else { let len = len.min(wd.len().saturating_sub(fcv) / 2); let u: Vec<u16> = (0..len).map(|j| u16le(&wd, fcv + 2 * j) as u16).collect(); text.extend(char::decode_utf16(u).map(|r| r.unwrap_or('?'))); }
             }
         }
         None => { // simple (non-complex) document

@@ -15,10 +15,10 @@ pub const FORMATS: &[(&str, &str, bool, bool)] = &[
     ("rtf", "Rich Text Format", true, true), ("docx", "Word", true, true), ("odt", "OpenDocument Text", true, true),
     ("docm", "Word (macro)", true, false), ("sxw", "OpenOffice 1.x", true, false), ("hwpx", "Hancom OWPML", true, false),
     ("hml", "Hancom Markup", true, false), ("abw", "AbiWord", true, false),
-    ("hwp", "Hancom HWP", true, false), ("doc", "Word 97-2003", true, false), ("pdf", "PDF", false, false),
-    ("pages", "Apple Pages", false, false), ("wpd", "WordPerfect", false, false), ("wps", "MS Works/WPS", false, false),
-    ("lwp", "Lotus Word Pro", false, false), ("wri", "Windows Write", false, false), ("cwk", "ClarisWorks", false, false),
-    ("uof", "UOF", false, false), ("gul", "JungUm GUL", false, false), ("jung", "JungUm", false, false),
+    ("hwp", "Hancom HWP", true, false), ("doc", "Word 97-2003", true, true), ("pdf", "PDF (text)", true, false),
+    ("pages", "Apple Pages", true, false), ("wpd", "WordPerfect", false, false), ("wps", "WPS (Word-compatible)", true, false),
+    ("lwp", "Lotus Word Pro", false, false), ("wri", "Windows Write", true, false), ("cwk", "ClarisWorks", false, false),
+    ("uof", "UOF", true, false), ("gul", "JungUm GUL", false, false), ("jung", "JungUm", false, false),
 ];
 const SOURCE: &[&str] = &["txt", "html", "xhtml", "xml", "tex", "rst", "org", "typ", "wiki", "adoc", "sgml", "gml"];
 
@@ -31,6 +31,8 @@ pub fn load(ext: &str, d: &[u8]) -> Result<Doc, String> {
         "omd" => { let c = zipio::read(d, "content.md")?.ok_or("OMD: content.md missing")?; let media = |n: &str| zipio::read(d, n).ok().flatten(); Ok(read_md(&String::from_utf8_lossy(&c), true, Some(&media))) }
         "rtf" => Ok(read_rtf(d)),
         "docx" | "docm" => crate::docx::read(d),
+        "pdf" => crate::pdf::read(d),
+        "wri" => crate::extra::read_wri(d), "uof" => crate::extra::read_uof(d), "pages" => crate::extra::read_pages(d), "wps" => crate::extra::read_wps(d),
         "doc" => crate::legacy::read_doc(d),
         "hwp" => crate::legacy::read_hwp(d),
         "odt" | "sxw" => read_odf(d),
@@ -45,6 +47,8 @@ pub fn load(ext: &str, d: &[u8]) -> Result<Doc, String> {
         _ => Err(format!("No reader for .{e} yet (see docs/project/roadmap.md)")),
     }
 }
+/// What the writer for `ext` cannot keep of this document (empty = nothing lost that we know of).
+pub fn save_warnings(ext: &str, doc: &Doc) -> Vec<String> { if ext.eq_ignore_ascii_case("doc") { crate::docwrite::warnings(doc) } else { vec![] } }
 pub fn save(ext: &str, doc: &Doc) -> Result<Vec<u8>, String> {
     let e = ext.to_lowercase();
     match e.as_str() {
@@ -60,6 +64,7 @@ pub fn save(ext: &str, doc: &Doc) -> Result<Vec<u8>, String> {
         }
         "rtf" => Ok(write_rtf(doc).into_bytes()),
         "docx" => Ok(crate::docx::write(doc)),
+        "doc" => crate::docwrite::write_doc(doc),
         "odt" => Ok(write_odt(doc)),
         _ => Err(format!("Saving .{e} is not supported")),
     }
@@ -68,8 +73,8 @@ pub fn save(ext: &str, doc: &Doc) -> Result<Vec<u8>, String> {
 // ---------- Markdown / OMD (OMD adds {c} {r} {j} alignment prefixes, <span s= c=> and media/ images) ----------
 type Media<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
 #[derive(Clone, Default)]
-struct F { b: bool, i: bool, u: bool, s: bool, size: Option<u8>, color: Option<u32>, link: Option<String>, spacing: Option<i8> }
-fn push_run(runs: &mut Vec<Run>, cur: &mut String, f: &F) { if !cur.is_empty() { runs.push(Run { text: std::mem::take(cur), bold: f.b, italic: f.i, underline: f.u, strike: f.s, size: f.size, color: f.color, link: f.link.clone(), spacing: f.spacing }); } }
+struct F { b: bool, i: bool, u: bool, s: bool, size: Option<u8>, color: Option<u32>, link: Option<String>, spacing: Option<i8>, script: u8, highlight: Option<u32>, font: Option<String> }
+fn push_run(runs: &mut Vec<Run>, cur: &mut String, f: &F) { if !cur.is_empty() { runs.push(Run { text: std::mem::take(cur), bold: f.b, italic: f.i, underline: f.u, strike: f.s, size: f.size, color: f.color, link: f.link.clone(), spacing: f.spacing, script: f.script, highlight: f.highlight, font: f.font.clone() }); } }
 /// Finds `[text](url)` starting at `k` (an unescaped '['); returns (text, url, index after ')').
 fn link_at(ch: &[char], k: usize) -> Option<(String, String, usize)> {
     let (mut depth, mut j) = (0, k);
@@ -94,10 +99,10 @@ fn inline(s: &str) -> Vec<Run> {
         else if at(k, "<span ") {
             push_run(&mut runs, &mut cur, &f); let end = ch[k..].iter().position(|c| *c == '>').map_or(ch.len() - 1, |p| k + p);
             for part in ch[k + 6..end].iter().collect::<String>().split_whitespace() {
-                if let Some(v) = part.strip_prefix("s=") { f.size = v.trim_matches('"').parse().ok(); } else if let Some(v) = part.strip_prefix("c=") { f.color = u32::from_str_radix(v.trim_matches('"'), 16).ok(); } else if let Some(v) = part.strip_prefix("t=") { f.spacing = v.trim_matches('"').parse().ok(); } }
+                if let Some(v) = part.strip_prefix("s=") { f.size = v.trim_matches('"').parse().ok(); } else if let Some(v) = part.strip_prefix("c=") { f.color = u32::from_str_radix(v.trim_matches('"'), 16).ok(); } else if let Some(v) = part.strip_prefix("t=") { f.spacing = v.trim_matches('"').parse().ok(); } else if let Some(v) = part.strip_prefix("v=") { f.script = v.trim_matches('"').parse().ok().filter(|x| *x <= 2).unwrap_or(0); } else if let Some(v) = part.strip_prefix("h=") { f.highlight = u32::from_str_radix(v.trim_matches('"'), 16).ok(); } else if let Some(v) = part.strip_prefix("f=") { f.font = Some(v.trim_matches('"').replace("%20", " ").replace("%3E", ">").replace("%25", "%")).filter(|x| !x.is_empty()); } }
             k = end + 1;
         }
-        else if at(k, "</span>") { push_run(&mut runs, &mut cur, &f); f.size = None; f.color = None; f.spacing = None; k += 7 }
+        else if at(k, "</span>") { push_run(&mut runs, &mut cur, &f); f.size = None; f.color = None; f.spacing = None; f.script = 0; f.highlight = None; f.font = None; k += 7 }
         else if ch[k] == '[' && link_at(&ch, k).is_some() {
             // [text](url): the text keeps its own formatting, every run of it gets the link target
             let (inner, url, end) = link_at(&ch, k).unwrap(); push_run(&mut runs, &mut cur, &f);
@@ -115,17 +120,21 @@ fn split_cells(line: &str) -> Vec<String> {
     out.push(cur.trim().to_string()); out
 }
 fn read_md(s: &str, omd: bool, media: Option<Media>) -> Doc {
-    let mut paras = vec![]; let (mut header, mut footer, mut page) = (String::new(), String::new(), Page::A4);
+    let mut paras = vec![]; let (mut header, mut footer, mut page) = (String::new(), String::new(), Page::A4); let mut props = Props::default();
     let src = s.replace("\r\n", "\n"); let lines: Vec<&str> = src.lines().collect();
-    for line in lines {
+    'lines: for line in lines {
         if line.trim().is_empty() { continue; }
         if omd { if let Some(d) = line.trim().strip_prefix("<!-- ").and_then(|x| x.strip_suffix(" -->")) {
+            for (k, slot) in [("title: ", 0), ("author: ", 1), ("subject: ", 2), ("keywords: ", 3)] { if let Some(v) = d.strip_prefix(k) { match slot { 0 => props.title = v.to_string(), 1 => props.author = v.to_string(), 2 => props.subject = v.to_string(), _ => props.keywords = v.to_string() } continue 'lines; } }
             if let Some(v) = d.strip_prefix("header: ") { header = v.to_string(); continue; } if let Some(v) = d.strip_prefix("footer: ") { footer = v.to_string(); continue; }
             if let Some(v) = d.strip_prefix("page: ") { let n: Vec<u16> = v.split(|c: char| c == 'x' || c.is_whitespace()).filter_map(|x| x.parse().ok()).collect(); if n.len() == 3 && n[0] > 0 && n[1] > 0 { page = Page { w_mm: n[0], h_mm: n[1], margin_mm: n[2] }; } continue; } } }
-        let mut l = line; let mut align = Align::Left; let mut spacing = None;
+        let mut l = line; let mut align = Align::Left; let mut spacing = None; let (mut before, mut after, mut page_break) = (None::<u16>, None::<u16>, false);
         if omd { loop {
             if let Some((t, a)) = [("{c}", Align::Center), ("{r}", Align::Right), ("{j}", Align::Justify)].into_iter().find(|(t, _)| l.starts_with(t)) { l = &l[t.len()..]; align = a; continue; }
             if let Some(rest) = l.strip_prefix("{s") { if let Some((n, tail)) = rest.split_once('}') { if let Ok(v) = n.parse::<u16>() { spacing = Some(v.clamp(50, 500)); l = tail; continue; } } }
+            if let Some(rest) = l.strip_prefix("{b") { if let Some((n, tail)) = rest.split_once('}') { if let Ok(v) = n.parse::<u16>() { before = Some(v.min(600)); l = tail; continue; } } }
+            if let Some(rest) = l.strip_prefix("{a") { if let Some((n, tail)) = rest.split_once('}') { if let Ok(v) = n.parse::<u16>() { after = Some(v.min(600)); l = tail; continue; } } }
+            if let Some(rest) = l.strip_prefix("{pb}") { page_break = true; l = rest; continue; }
             break; } }
         let tl = l.trim();
         if tl.len() > 1 && tl.starts_with('|') && tl.ends_with('|') {
@@ -147,10 +156,10 @@ fn read_md(s: &str, omd: bool, media: Option<Media>) -> Doc {
         let (style, body) = if let Some(x) = l.strip_prefix("### ") { (Style::H3, x) } else if let Some(x) = l.strip_prefix("## ") { (Style::H2, x) }
             else if let Some(x) = l.strip_prefix("# ") { (Style::H1, x) } else if let Some(x) = l.strip_prefix("% ") { (Style::Title, x) }
             else if let Some(x) = l.strip_prefix("> ") { (Style::Quote, x) } else if let Some(x) = l.strip_prefix("    ") { (Style::Code, x) } else { (Style::Normal, l) };
-        let mut p = Para { style, align, spacing, runs: inline(body), ..Default::default() }; p.normalize(); paras.push(p);
+        let mut p = Para { style, align, spacing, before, after, page_break, runs: inline(body), ..Default::default() }; p.normalize(); paras.push(p);
     }
     if paras.is_empty() { paras.push(Para::default()); }
-    Doc { paras, header, footer, page }
+    Doc { paras, header, footer, page, props }
 }
 fn runs_md(runs: &[Run], omd: bool, cell: bool) -> String {
     let mut o = String::new();
@@ -160,8 +169,8 @@ fn runs_md(runs: &[Run], omd: bool, cell: bool) -> String {
         let (core, lead, trail) = if omd { (t.as_str(), "", "") } else { (t.trim(), &t[..t.len() - t.trim_start().len()], &t[t.trim_end().len()..]) };
         o.push_str(lead);
         if !core.is_empty() {
-            let span = omd && (r.size.is_some() || r.color.is_some() || r.spacing.is_some());
-            if span { o.push_str("<span"); if let Some(s) = r.size { o.push_str(&format!(" s={s}")); } if let Some(c) = r.color { o.push_str(&format!(" c={c:06X}")); } if let Some(t) = r.spacing { o.push_str(&format!(" t={t}")); } o.push('>'); }
+            let span = omd && (r.size.is_some() || r.color.is_some() || r.spacing.is_some() || r.script != 0 || r.highlight.is_some() || r.font.is_some());
+            if span { o.push_str("<span"); if let Some(s) = r.size { o.push_str(&format!(" s={s}")); } if let Some(c) = r.color { o.push_str(&format!(" c={c:06X}")); } if let Some(t) = r.spacing { o.push_str(&format!(" t={t}")); } if r.script != 0 { o.push_str(&format!(" v={}", r.script)); } if let Some(h) = r.highlight { o.push_str(&format!(" h={h:06X}")); } if let Some(f) = &r.font { o.push_str(&format!(" f={}", f.replace('%', "%25").replace(' ', "%20").replace('>', "%3E"))); } o.push('>'); }
             if r.link.is_some() { o.push('['); }
             if r.underline { o.push_str("<u>"); } if r.bold { o.push_str("**"); } if r.strike { o.push_str("~~"); } if r.italic { o.push('*'); }
             o.push_str(core);
@@ -179,12 +188,13 @@ fn write_md(d: &Doc, omd: bool) -> (String, Vec<(String, std::sync::Arc<Vec<u8>>
     let mut prev_table = false;
     if omd {
         if d.page != Page::A4 { o.push_str(&format!("<!-- page: {}x{} {} -->\n", d.page.w_mm, d.page.h_mm, d.page.margin_mm)); }
+        for (k, v) in [("title", &d.props.title), ("author", &d.props.author), ("subject", &d.props.subject), ("keywords", &d.props.keywords)] { if !v.is_empty() { o.push_str(&format!("<!-- {k}: {} -->\n", v.replace('\n', " ").replace("-->", "-- >"))); } }
         if !d.header.is_empty() { o.push_str(&format!("<!-- header: {} -->\n", d.header.replace('\n', " ").replace("-->", "-- >"))); }
         if !d.footer.is_empty() { o.push_str(&format!("<!-- footer: {} -->\n", d.footer.replace('\n', " ").replace("-->", "-- >"))); }
         if o.len() > 0 { o.push('\n'); }
     }
     for p in &d.paras {
-        if omd { o.push_str(match p.align { Align::Center => "{c}", Align::Right => "{r}", Align::Justify => "{j}", _ => "" }); if let Some(s) = p.spacing { o.push_str(&format!("{{s{s}}}")); } }
+        if omd { o.push_str(match p.align { Align::Center => "{c}", Align::Right => "{r}", Align::Justify => "{j}", _ => "" }); if let Some(s) = p.spacing { o.push_str(&format!("{{s{s}}}")); } if let Some(v) = p.before { o.push_str(&format!("{{b{v}}}")); } if let Some(v) = p.after { o.push_str(&format!("{{a{v}}}")); } if p.page_break { o.push_str("{pb}"); } }
         if p.table {
             let cells = p.cells(); o.push('|'); for c in &cells { o.push(' '); o.push_str(&runs_md(c, omd, true)); o.push_str(" |"); } o.push('\n');
             if !prev_table { o.push('|'); for _ in &cells { o.push_str("---|"); } o.push('\n'); }
@@ -259,7 +269,7 @@ fn write_rtf(d: &Doc) -> String {
 }
 
 // ---------- ODT / SXW ----------
-fn read_odf(d: &[u8]) -> Result<Doc, String> {
+pub(crate) fn read_odf(d: &[u8]) -> Result<Doc, String> {
     let x = zipio::read(d, "content.xml")?.ok_or("ODF: content.xml missing")?;
     let evs = xml::parse(&String::from_utf8_lossy(&x));
     let (mut tf, mut pa): (HashMap<String, (bool, bool, bool)>, HashMap<String, Align>) = Default::default();
@@ -279,7 +289,7 @@ fn read_odf(d: &[u8]) -> Result<Doc, String> {
             "span" => fs.push(tf.get(attr(&a, "style-name").unwrap_or("")).copied().unwrap_or(*fs.last().unwrap())),
             "tab" | "s" if inp => p.runs.push(Run::plain(" ")),
             "table-row" => row.clear(), "table-cell" => { in_cell = true; cell.clear(); } _ => {} },
-        Ev::End(n) => match n.as_str() { "span" => { fs.pop(); }
+        Ev::End(n) => match n.as_str() { "span" => { if fs.len() > 1 { fs.pop(); } } // an unbalanced end tag must not empty the stack
             "p" | "h" if inp => { inp = false; p.normalize(); if in_cell { if !cell.is_empty() { cell.push(Run::plain(" ")); } cell.extend(std::mem::take(&mut p.runs)); } else { paras.push(std::mem::take(&mut p)); } }
             "table-cell" => { in_cell = false; row.push(std::mem::take(&mut cell)); }
             "table-row" => { let mut t = Para { table: true, ..Default::default() }; for (i, c) in row.drain(..).enumerate() { if i > 0 { t.runs.push(Run::plain("\t")); } t.runs.extend(c); } t.normalize(); paras.push(t); }
@@ -315,7 +325,7 @@ fn write_odt(d: &Doc) -> Vec<u8> {
 }
 
 // ---------- generic XML paragraph extraction (HWPX/HML/ABW) ----------
-fn xml_paras(s: &str, ptag: &str, ttag: &str) -> Vec<Para> {
+pub(crate) fn xml_paras(s: &str, ptag: &str, ttag: &str) -> Vec<Para> {
     let (mut out, mut cur, mut depth, mut in_t) = (vec![], String::new(), 0usize, 0usize);
     for ev in xml::parse(s) { match ev {
         Ev::Start(n, _) if n == ptag => { depth += 1; if depth == 1 { cur.clear(); } }

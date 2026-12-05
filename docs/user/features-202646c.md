@@ -1,3 +1,5 @@
+<p align="right"><img src="../../assets/logo/OmniOfficeWord.png" alt="OmniOffice" width="120"></p>
+
 # New in 202646c
 
 All commands have Google Material Symbols icons: ribbon buttons show icon + label (style gallery entries stay text previews),

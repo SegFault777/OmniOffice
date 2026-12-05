@@ -1,3 +1,5 @@
+<p align="right"><img src="../../assets/logo/OmniOfficeWord.png" alt="OmniOffice" width="120"></p>
+
 # Format research
 
 - HWP: Hancom binary format (OLE2 compound file; spec published by Hancom). HWPX: OWPML ZIP+XML.

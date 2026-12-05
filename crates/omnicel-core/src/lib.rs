@@ -4,6 +4,10 @@
 //! SUMIF COUNTIF CONCAT LEN UPPER LOWER. OMC = stored ZIP: mimetype, manifest.json, sheet.csv, formats.csv, charts.csv.
 use omni_common::zipio;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+pub mod ods;
+pub mod open;
+pub mod ops;
+pub mod xls;
 pub mod xlsx;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -20,10 +24,10 @@ pub fn parse_ref(s: &str) -> Option<(u32, u32)> {
     let row: u32 = s[l..].parse().ok()?; if row == 0 { None } else { Some((row - 1, col)) }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum NumFmt { #[default] General, Fixed2, Percent, Currency, Thousands, Date }
+pub enum NumFmt { #[default] General, Fixed2, Percent, Currency, Thousands, Date, Won }
 impl NumFmt {
     pub fn code(self) -> u8 { self as u8 }
-    pub fn from_code(c: u8) -> NumFmt { [NumFmt::General, NumFmt::Fixed2, NumFmt::Percent, NumFmt::Currency, NumFmt::Thousands, NumFmt::Date].get(c as usize).copied().unwrap_or_default() }
+    pub fn from_code(c: u8) -> NumFmt { [NumFmt::General, NumFmt::Fixed2, NumFmt::Percent, NumFmt::Currency, NumFmt::Thousands, NumFmt::Date, NumFmt::Won].get(c as usize).copied().unwrap_or_default() }
 }
 fn group(n: f64, decimals: usize) -> String {
     let s = format!("{:.*}", decimals, n.abs()); let (i, f) = s.split_once('.').map_or((s.as_str(), ""), |(a, b)| (a, b));
@@ -32,7 +36,7 @@ fn group(n: f64, decimals: usize) -> String {
 }
 pub fn format_num(n: f64, f: NumFmt) -> String {
     match f { NumFmt::General => Value::Num(n).show(), NumFmt::Fixed2 => format!("{n:.2}"), NumFmt::Percent => format!("{:.2}%", n * 100.0),
-        NumFmt::Currency => if n < 0.0 { format!("-${}", group(-n, 2)) } else { format!("${}", group(n, 2)) }, NumFmt::Thousands => group(n, if n.fract() == 0.0 { 0 } else { 2 }), NumFmt::Date => { let (y, m, d) = civil_from_days(n.floor() as i64 - 25569); format!("{y:04}-{m:02}-{d:02}") } }
+        NumFmt::Currency => if n < 0.0 { format!("-${}", group(-n, 2)) } else { format!("${}", group(n, 2)) }, NumFmt::Thousands => group(n, if n.fract() == 0.0 { 0 } else { 2 }), NumFmt::Won => if n.round() < 0.0 { format!("-₩{}", group(-n.round(), 0)) } else { format!("₩{}", group(n.round(), 0)) }, NumFmt::Date => { let (y, m, d) = civil_from_days(n.floor() as i64 - 25569); format!("{y:04}-{m:02}-{d:02}") } }
 }
 /// Civil date (year, month, day) for a day count since 1970-01-01 (Howard Hinnant's algorithm).
 pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
@@ -61,7 +65,11 @@ pub fn parse_cond(s: &str) -> Option<(CondOp, String)> {
 }
 pub const DEFAULT_COL_W: f32 = 104.;
 #[derive(Default, Clone, Debug)]
-pub struct Sheet { cells: BTreeMap<(u32, u32), String>, fmts: BTreeMap<(u32, u32), CellFmt>, pub charts: Vec<Chart>, col_w: BTreeMap<u32, f32>, pub hidden: BTreeSet<u32>, pub freeze: (u32, u32), pub cond: Vec<CondRule> }
+pub struct Sheet { cells: BTreeMap<(u32, u32), String>, fmts: BTreeMap<(u32, u32), CellFmt>, pub charts: Vec<Chart>, col_w: BTreeMap<u32, f32>, pub hidden: BTreeSet<u32>, pub freeze: (u32, u32), pub cond: Vec<CondRule>,
+    /// Merged ranges (first row, first column, last row, last column); the content of a merged cell is the one in its top-left corner.
+    merges: Vec<(u32, u32, u32, u32)>,
+    /// Cell notes (comments).
+    notes: BTreeMap<(u32, u32), String> }
 impl Sheet {
     pub fn set(&mut self, r: u32, c: u32, raw: &str) { if raw.is_empty() { self.cells.remove(&(r, c)); } else { self.cells.insert((r, c), raw.to_string()); } }
     pub fn raw(&self, r: u32, c: u32) -> &str { self.cells.get(&(r, c)).map_or("", |s| s.as_str()) }
@@ -70,14 +78,26 @@ impl Sheet {
     pub fn update_fmt(&mut self, r1: u32, c1: u32, r2: u32, c2: u32, f: impl Fn(&mut CellFmt)) {
         for r in r1.min(r2)..=r1.max(r2) { for c in c1.min(c2)..=c1.max(c2) { let mut x = self.fmt(r, c); f(&mut x); if x == CellFmt::default() { self.fmts.remove(&(r, c)); } else { self.fmts.insert((r, c), x); } } }
     }
-    pub fn eval(&self, r: u32, c: u32) -> Value { self.eval_in(r, c, &mut HashSet::new()) }
+    pub fn eval(&self, r: u32, c: u32) -> Value {
+        let v = self.eval_in(r, c, &mut HashSet::new());
+        if v == Value::Err("#DEEP") { return self.eval_deep(r, c); }
+        v
+    }
+    /// Long dependency chains (a running total over thousands of rows) need more stack than a UI thread has: evaluate them on a helper thread.
+    fn eval_deep(&self, r: u32, c: u32) -> Value {
+        std::thread::scope(|sc| {
+            let h = std::thread::Builder::new().stack_size(512 << 20).spawn_scoped(sc, || { CHAIN_LIMIT.with(|l| l.set(MAX_CHAIN_DEEP)); self.eval_in(r, c, &mut HashSet::new()) });
+            match h { Ok(h) => h.join().unwrap_or(Value::Err("#REF!")), Err(_) => Value::Err("#REF!") }
+        })
+    }
     /// Text shown in the grid: the value with the cell's number format applied.
     pub fn display(&self, r: u32, c: u32) -> String { match self.eval(r, c) { Value::Num(n) => format_num(n, self.fmt(r, c).num), v => v.show() } }
     fn eval_in(&self, r: u32, c: u32, seen: &mut HashSet<(u32, u32)>) -> Value {
         let raw = self.raw(r, c);
         let Some(f) = raw.strip_prefix('=') else { return raw.trim().parse::<f64>().map(Value::Num).unwrap_or_else(|_| Value::Text(raw.to_string())) };
         if !seen.insert((r, c)) { return Value::Err("#CYCLE!"); }
-        let mut p = P { s: f.chars().collect(), i: 0, sh: self, seen };
+        let limit = CHAIN_LIMIT.with(|l| l.get()); if seen.len() > limit { seen.remove(&(r, c)); return Value::Err(if limit == MAX_CHAIN { "#DEEP" } else { "#REF!" }); }
+        let mut p = P { s: f.chars().collect(), i: 0, sh: self, seen, depth: 0 };
         let v = p.cmp(); p.ws(); let v = if p.i < p.s.len() { Value::Err("#PARSE!") } else { v };
         p.seen.remove(&(r, c)); v
     }
@@ -158,10 +178,11 @@ impl Sheet {
     /// Sort the rows of a range by the values in column `key` (numbers before text). Formulas are moved as text, not adjusted.
     pub fn sort_rows(&mut self, r1: u32, c1: u32, r2: u32, c2: u32, key: u32, asc: bool) {
         let (ra, rb, ca, cb) = (r1.min(r2), r1.max(r2), c1.min(c2), c1.max(c2));
-        let mut rows: Vec<(Value, Vec<String>)> = (ra..=rb).map(|r| (self.eval(r, key), (ca..=cb).map(|c| self.raw(r, c).to_string()).collect())).collect();
+        let mut rows: Vec<(Value, u32, Vec<String>)> = (ra..=rb).map(|r| (self.eval(r, key), r, (ca..=cb).map(|c| self.raw(r, c).to_string()).collect())).collect();
         let ord = |a: &Value, b: &Value| match (a, b) { (Value::Num(x), Value::Num(y)) => x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal), (Value::Num(_), _) => std::cmp::Ordering::Less, (_, Value::Num(_)) => std::cmp::Ordering::Greater, _ => a.show().to_lowercase().cmp(&b.show().to_lowercase()) };
         rows.sort_by(|a, b| if asc { ord(&a.0, &b.0) } else { ord(&b.0, &a.0) });
-        for (i, (_, cells)) in rows.into_iter().enumerate() { for (j, v) in cells.iter().enumerate() { self.set(ra + i as u32, ca + j as u32, v); } }
+        // a moved row keeps its formulas pointing at the same relative cells (=B5*C5 moved up a row becomes =B4*C4)
+        for (i, (_, old, cells)) in rows.into_iter().enumerate() { let dr = (ra + i as u32) as i32 - old as i32; for (j, v) in cells.iter().enumerate() { let v = if dr != 0 && v.starts_with('=') { shift_formula(v, dr, 0) } else { v.clone() }; self.set(ra + i as u32, ca + j as u32, &v); } }
     }
     /// Put =SUM(...) in (r, c) over the numbers directly above (or, failing that, directly to the left).
     pub fn autosum(&mut self, r: u32, c: u32) -> bool {
@@ -209,8 +230,10 @@ impl Sheet {
         let mut meta = String::new();
         for (c, w) in &self.col_w { meta.push_str(&format!("colw,{c},{w}\n")); } for r in &self.hidden { meta.push_str(&format!("hidden,{r}\n")); }
         if self.freeze != (0, 0) { meta.push_str(&format!("freeze,{},{}\n", self.freeze.0, self.freeze.1)); }
+        for m in &self.merges { meta.push_str(&format!("merge,{},{},{},{}\n", m.0, m.1, m.2, m.3)); }
         for k in &self.cond { meta.push_str(&format!("cond,{},{},{},{},{},{:06X},{}\n", k.op as u8, k.range.0, k.range.1, k.range.2, k.range.3, k.fill, k.value)); }
-        vec![(format!("{prefix}sheet.csv"), self.to_csv().into_bytes()), (format!("{prefix}formats.csv"), fm.into_bytes()), (format!("{prefix}charts.csv"), cs.into_bytes()), (format!("{prefix}meta.txt"), meta.into_bytes())]
+        let notes: String = self.notes.iter().map(|((r, c), t)| format!("{r},{c},{}\n", t.replace('\\', "\\\\").replace('\n', "\\n"))).collect();
+        vec![(format!("{prefix}notes.txt"), notes.into_bytes()), (format!("{prefix}sheet.csv"), self.to_csv().into_bytes()), (format!("{prefix}formats.csv"), fm.into_bytes()), (format!("{prefix}charts.csv"), cs.into_bytes()), (format!("{prefix}meta.txt"), meta.into_bytes())]
     }
     fn load_files(prefix: &str, read: &dyn Fn(&str) -> Option<Vec<u8>>) -> Option<Sheet> {
         let mut s = Sheet::from_csv(&String::from_utf8_lossy(&read(&format!("{prefix}sheet.csv"))?)); let hex = |t: &str| u32::from_str_radix(t, 16).ok();
@@ -221,8 +244,11 @@ impl Sheet {
         if let Some(f) = read(&format!("{prefix}meta.txt")) { for l in String::from_utf8_lossy(&f).lines() { let t: Vec<&str> = l.splitn(8, ',').collect(); let n = |i: usize| t.get(i).and_then(|x| x.parse::<u32>().ok());
             match t[0] { "colw" => if let (Some(c), Some(w)) = (n(1), t.get(2).and_then(|x| x.parse::<f32>().ok())) { s.col_w.insert(c, w); }, "hidden" => if let Some(r) = n(1) { s.hidden.insert(r); },
                 "freeze" => if let (Some(r), Some(c)) = (n(1), n(2)) { s.freeze = (r, c); },
+                "merge" => if let (Some(a), Some(b), Some(c), Some(d)) = (n(1), n(2), n(3), n(4)) { s.merges.push((a, b, c, d)); },
                 "cond" => if let (Some(o), Some(a), Some(b), Some(c), Some(d)) = (n(1), n(2), n(3), n(4), n(5)) { if let Some(fill) = t.get(6).and_then(|x| hex(x)) { s.cond.push(CondRule { range: (a, b, c, d), op: [CondOp::Gt, CondOp::Lt, CondOp::Eq, CondOp::Contains].get(o as usize).copied().unwrap_or(CondOp::Eq), value: t.get(7).unwrap_or(&"").to_string(), fill }); } },
                 _ => {} } } }
+        if let Some(f) = read(&format!("{prefix}notes.txt")) { for l in String::from_utf8_lossy(&f).lines() { let t: Vec<&str> = l.splitn(3, ',').collect();
+            if let (Some(r), Some(c), Some(x)) = (t.first().and_then(|v| v.parse().ok()), t.get(1).and_then(|v| v.parse().ok()), t.get(2)) { let mut out = String::new(); let mut it = x.chars(); while let Some(ch) = it.next() { if ch == '\\' { match it.next() { Some('n') => out.push('\n'), Some(o) => out.push(o), None => {} } } else { out.push(ch); } } s.notes.insert((r, c), out); } } }
         Some(s)
     }
     pub fn to_omc(&self) -> Vec<u8> { Workbook { sheets: vec![("Sheet1".into(), self.clone())] }.to_omc() }
@@ -268,7 +294,25 @@ pub fn shift_formula(f: &str, dr: i32, dc: i32) -> String {
     }
     o
 }
-struct P<'a> { s: Vec<char>, i: usize, sh: &'a Sheet, seen: &'a mut HashSet<(u32, u32)> }
+/// Deepest nesting of brackets / unary minus / function calls accepted in one formula.
+const MAX_NEST: u32 = 64;
+/// Largest range (in cells) a function argument may spell out before it is cut to the used area.
+const MAX_RANGE_CELLS: u64 = 1_000_000;
+/// Longest chain of cells that depend on each other (A1 -> A2 -> A3 ...) evaluated recursively.
+const MAX_CHAIN: usize = 400;
+/// The same limit when the evaluation runs on the big-stack helper thread.
+const MAX_CHAIN_DEEP: usize = 30_000;
+thread_local! { static CHAIN_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_CHAIN) }; }
+struct P<'a> { s: Vec<char>, i: usize, sh: &'a Sheet, seen: &'a mut HashSet<(u32, u32)>, depth: u32 }
+/// Comparison operators: numbers compare as numbers, anything else as text without regard to case; a number is less than any text.
+fn compare(a: &Value, b: &Value, op: &str) -> Value {
+    use std::cmp::Ordering::*;
+    if let Value::Err(e) = a { return Value::Err(e); } if let Value::Err(e) = b { return Value::Err(e); }
+    // an empty cell counts as 0 next to a number
+    let (a, b) = (&match (a, b) { (Value::Text(t), Value::Num(_)) if t.is_empty() => Value::Num(0.), _ => a.clone() }, &match (a, b) { (Value::Num(_), Value::Text(t)) if t.is_empty() => Value::Num(0.), _ => b.clone() });
+    let ord = match (a, b) { (Value::Num(x), Value::Num(y)) => x.partial_cmp(y).unwrap_or(Equal), (Value::Num(_), _) => Less, (_, Value::Num(_)) => Greater, _ => a.show().to_lowercase().cmp(&b.show().to_lowercase()) };
+    Value::Num(match op { "<" => ord == Less, "<=" => ord != Greater, ">" => ord == Greater, ">=" => ord != Less, "=" => ord == Equal, _ => ord != Equal } as u8 as f64)
+}
 fn num(v: &Value) -> Result<f64, Value> { match v { Value::Num(n) => Ok(*n), Value::Err(_) => Err(v.clone()), Value::Text(t) => if t.is_empty() { Ok(0.) } else { Err(Value::Err("#VALUE!")) } } }
 fn crit_match(v: &Value, crit: &Value) -> bool {
     let (op, rhs) = match crit { Value::Text(t) => { let t = t.trim(); let op = ["<=", ">=", "<>", "<", ">", "="].iter().find(|o| t.starts_with(**o)).copied().unwrap_or("="); (op, t.strip_prefix(op).unwrap_or(t).trim().to_string()) } o => ("=", o.show()) };
@@ -277,12 +321,19 @@ fn crit_match(v: &Value, crit: &Value) -> bool {
 }
 impl<'a> P<'a> {
     fn ws(&mut self) { while self.s.get(self.i).map_or(false, |c| c.is_whitespace()) { self.i += 1; } }
-    fn eat(&mut self, t: &str) -> bool { self.ws(); let n = t.chars().count(); if self.s[self.i..].iter().take(n).collect::<String>() == t { self.i += n; true } else { false } }
-    fn cmp(&mut self) -> Value {
-        let a = self.add();
-        for (op, f) in [("<=", (|a: f64, b: f64| a <= b) as fn(f64, f64) -> bool), (">=", |a, b| a >= b), ("<>", |a, b| a != b), ("<", |a, b| a < b), (">", |a, b| a > b), ("=", |a, b| a == b)] {
-            if self.eat(op) { let b = self.add(); return match (num(&a), num(&b)) { (Ok(x), Ok(y)) => Value::Num(f(x, y) as u8 as f64), (Err(e), _) | (_, Err(e)) => e }; }
+    fn eat(&mut self, t: &str) -> bool { self.ws(); let n = t.chars().count(); if self.s.get(self.i..).map_or(false, |r| r.iter().take(n).collect::<String>() == t) { self.i += n; true } else { false } }
+    fn cmp(&mut self) -> Value { if self.depth >= MAX_NEST { return Value::Err("#PARSE!"); } self.depth += 1; let v = self.cmp_inner(); self.depth -= 1; v }
+    fn cmp_inner(&mut self) -> Value {
+        let a = self.concat();
+        for op in ["<=", ">=", "<>", "<", ">", "="] {
+            if self.eat(op) { let b = self.concat(); return compare(&a, &b, op); }
         }
+        a
+    }
+    /// `&` joins the shown text of its operands (errors win).
+    fn concat(&mut self) -> Value {
+        let mut a = self.add();
+        while self.eat("&") { let b = self.add(); a = match (&a, &b) { (Value::Err(e), _) | (_, Value::Err(e)) => Value::Err(e), _ => Value::Text(format!("{}{}", a.show(), b.show())) }; }
         a
     }
     fn add(&mut self) -> Value { let mut a = self.mul(); loop { let op = if self.eat("+") { 1. } else if self.eat("-") { -1. } else { return a }; let b = self.mul(); a = match (num(&a), num(&b)) { (Ok(x), Ok(y)) => Value::Num(x + op * y), (Err(e), _) | (_, Err(e)) => e }; } }
@@ -291,11 +342,14 @@ impl<'a> P<'a> {
         loop { let div = if self.eat("*") { false } else if self.eat("/") { true } else { return a }; let b = self.unary();
             a = match (num(&a), num(&b)) { (Ok(x), Ok(y)) => if div && y == 0. { Value::Err("#DIV/0!") } else { Value::Num(if div { x / y } else { x * y }) }, (Err(e), _) | (_, Err(e)) => e }; }
     }
-    fn unary(&mut self) -> Value { if self.eat("-") { return match num(&self.unary()) { Ok(x) => Value::Num(-x), Err(e) => e }; } self.atom() }
+    fn unary(&mut self) -> Value {
+        if self.depth >= MAX_NEST { self.i = self.s.len() + 1; return Value::Err("#PARSE!"); }
+        if self.eat("-") { self.depth += 1; let v = self.unary(); self.depth -= 1; return match num(&v) { Ok(x) => Value::Num(-x), Err(e) => e }; } self.atom()
+    }
     fn atom(&mut self) -> Value {
         self.ws();
         if self.eat("(") { let v = self.cmp(); if !self.eat(")") { return Value::Err("#PARSE!"); } return v; }
-        if self.s.get(self.i) == Some(&'"') { self.i += 1; let st = self.i; while self.i < self.s.len() && self.s[self.i] != '"' { self.i += 1; } let t: String = self.s[st..self.i].iter().collect(); self.i += 1; return Value::Text(t); }
+        if self.s.get(self.i) == Some(&'"') { self.i += 1; let st = self.i; while self.i < self.s.len() && self.s[self.i] != '"' { self.i += 1; } let t: String = self.s[st..self.i].iter().collect(); if self.i < self.s.len() { self.i += 1; } return Value::Text(t); }
         let st = self.i; while self.s.get(self.i).map_or(false, |c| c.is_ascii_alphanumeric() || *c == '.' || *c == '_' || *c == '$') { self.i += 1; }
         let w: String = self.s[st..self.i].iter().collect(); if w.is_empty() { return Value::Err("#PARSE!"); }
         if let Ok(n) = w.parse::<f64>() { return Value::Num(n); }
@@ -311,7 +365,11 @@ impl<'a> P<'a> {
             if self.s.get(j) == Some(&':') && parse_ref(&a).is_some() {
                 let mut k = j + 1; while self.s.get(k).map_or(false, |c| c.is_ascii_alphanumeric() || *c == '$') { k += 1; }
                 let b: String = self.s[j + 1..k].iter().collect();
-                if let (Some((r1, c1)), Some((r2, c2))) = (parse_ref(&a), parse_ref(&b)) { self.i = k; let mut g = vec![]; for r in r1.min(r2)..=r1.max(r2) { for c in c1.min(c2)..=c1.max(c2) { g.push(self.sh.eval_in(r, c, self.seen)); } } groups.push(g); }
+                if let (Some((r1, c1)), Some((r2, c2))) = (parse_ref(&a), parse_ref(&b)) { self.i = k; let mut g = vec![]; let (rlo, mut rhi, clo, mut chi) = (r1.min(r2), r1.max(r2), c1.min(c2), c1.max(c2));
+                    let size = |rhi: u32, chi: u32| (rhi - rlo + 1) as u64 * (chi - clo + 1) as u64;
+                    if size(rhi, chi) > MAX_RANGE_CELLS { let (mr, mc) = self.sh.dims(); rhi = rhi.min(mr.saturating_sub(1)).max(rlo); chi = chi.min(mc.saturating_sub(1)).max(clo); } // huge range: only the used area matters
+                    if size(rhi, chi) > MAX_RANGE_CELLS { return Value::Err("#VALUE!"); }
+                    for r in rlo..=rhi { for c in clo..=chi { g.push(self.sh.eval_in(r, c, self.seen)); } } groups.push(g); }
             } else { let v = self.cmp(); groups.push(vec![v]); }
             if self.eat(")") { break; } if !self.eat(",") { return Value::Err("#PARSE!"); } } }
         let first = |i: usize| groups.get(i).and_then(|g| g.first()).cloned();
@@ -336,7 +394,8 @@ impl<'a> P<'a> {
             "ABS" => nums.first().map_or(Value::Err("#VALUE!"), |x| Value::Num(x.abs())),
             "ROUND" => match (nums.first(), nums.get(1)) { (Some(x), Some(d)) => { let m = 10f64.powi(*d as i32); Value::Num((x * m).round() / m) } (Some(x), None) => Value::Num(x.round()), _ => Value::Err("#VALUE!") },
             "AND" => Value::Num(nums.iter().all(|n| *n != 0.) as u8 as f64), "OR" => Value::Num(nums.iter().any(|n| *n != 0.) as u8 as f64), "NOT" => nums.first().map_or(Value::Err("#VALUE!"), |x| Value::Num((*x == 0.) as u8 as f64)),
-            "CONCAT" => Value::Text(args.iter().map(|v| v.show()).collect()), "LEN" => args.first().map_or(Value::Err("#VALUE!"), |v| Value::Num(v.show().chars().count() as f64)),
+            "CONCAT" => Value::Text(args.iter().map(|v| v.show()).collect()),
+            "NUMBERSTRING" => match (args.first().map(num), args.get(1).map(num)) { (Some(Ok(n)), Some(Ok(t))) if n >= 0. && n < 1e16 => ops::number_string(n.floor() as i64, t as u8).map_or(Value::Err("#VALUE!"), Value::Text), _ => Value::Err("#VALUE!") }, "LEN" => args.first().map_or(Value::Err("#VALUE!"), |v| Value::Num(v.show().chars().count() as f64)),
             "UPPER" => args.first().map_or(Value::Err("#VALUE!"), |v| Value::Text(v.show().to_uppercase())), "LOWER" => args.first().map_or(Value::Err("#VALUE!"), |v| Value::Text(v.show().to_lowercase())),
             _ => Value::Err("#NAME?"),
         }
@@ -371,4 +430,27 @@ mod tests { use super::*;
     }
     #[test] fn tsv_copy_paste() { let mut s = sh(); let t = s.range_tsv(0, 0, 2, 0); assert_eq!(t, "10\n20\n=SUM(A1:A2)*2\n"); let n = s.paste_tsv(5, 3, "x\ty\n1\t2\n"); assert_eq!(n, (2, 2)); assert_eq!((s.raw(5, 3), s.raw(6, 4)), ("x", "2")); s.clear_range(5, 3, 6, 4); assert_eq!(s.raw(6, 4), ""); }
     #[test] fn files() { let s = sh(); assert_eq!(Sheet::from_csv(&s.to_csv()).to_csv(), s.to_csv()); let back = Sheet::from_omc(&s.to_omc()).unwrap(); assert_eq!(back.raw(0, 2), "he said \"hi\", ok"); assert_eq!(back.eval(2, 0), Value::Num(60.)); }
+}
+#[cfg(test)]
+mod depth_tests { use super::*;
+    #[test] fn concat_and_text_comparison() {
+        let mut s = Sheet::default(); s.set(0, 0, "Hello"); s.set(0, 1, "5");
+        for (f, want) in [("=A1&\" \"&\"World\"", "Hello World"), ("=A1&B1", "Hello5"), ("=\"a\"&1+2", "a3"), ("=A1=\"hello\"", "1"), ("=A1<>\"x\"", "1"), ("=\"b\">\"a\"", "1"), ("=\"a\">=\"b\"", "0"), ("=B1>3", "1"), ("=C1>0", "0"), ("=C1=0", "1"), ("=B1<\"zzz\"", "1"), ("=IF(A1=\"Hello\",\"yes\",\"no\")", "yes"), ("=1/0&\"x\"", "#DIV/0!"), ("=A1&", "#PARSE!")] { s.set(5, 5, f); assert_eq!(s.display(5, 5), want, "{f}"); }
+    }
+    /// Runs `f` on a thread with the given stack size (like a UI thread) and reports whether it survived.
+    fn on_stack<F: FnOnce() + Send + 'static>(kb: usize, f: F) { std::thread::Builder::new().stack_size(kb * 1024).spawn(f).unwrap().join().unwrap(); }
+    #[test] fn long_dependency_chain_is_safe_on_a_small_stack() {
+        on_stack(1024, || { // 1 MB is the Windows main thread default
+            let mut s = Sheet::default(); s.set(0, 0, "1"); for r in 1..5000u32 { s.set(r, 0, &format!("=A{}+1", r)); }
+            assert_eq!(s.display(300, 0), "301"); assert_eq!(s.display(1500, 0), "1501"); assert_eq!(s.eval(4999, 0), Value::Num(5000.));
+            let mut t = Sheet::default(); t.set(0, 0, "1"); for r in 1..40_000u32 { t.set(r, 0, &format!("=A{}+1", r)); } assert_eq!(t.eval(39_999, 0), Value::Err("#REF!"), "absurdly long chains are refused");
+        });
+    }
+    #[test] fn nested_formulas_do_not_overflow() {
+        on_stack(1024, || {
+            let mut s = Sheet::default(); s.set(0, 0, &format!("={}1{}", "(".repeat(5000), ")".repeat(5000))); s.set(1, 0, &format!("={}", "-".repeat(20000)));
+            s.set(2, 0, "=\"open"); s.set(3, 0, &format!("={}1{}", "SUM(".repeat(3000), ")".repeat(3000))); s.set(4, 0, &format!("={}1", "-".repeat(30)));
+            for r in 0..4 { let _ = s.display(r, 0); } assert_eq!(s.eval(4, 0), Value::Num(1.)); assert_eq!(s.eval(0, 0), Value::Err("#PARSE!"));
+        });
+    }
 }

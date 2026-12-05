@@ -43,6 +43,13 @@ pub const COMMANDS: &[Command] = &[
     c("page.margin.15", "Narrow", "Layout", "Margins", ""), c("page.margin.25", "Normal", "Layout", "Margins", ""), c("page.margin.35", "Wide", "Layout", "Margins", ""),
     c("header.edit", "Edit Header", "Layout", "Header & Footer", ""), c("footer.edit", "Edit Footer", "Layout", "Header & Footer", ""),
     c("view.manuscript", "Manuscript Paper", "View", "Show", ""),
+    // build 202649a
+    c("script.super", "Superscript", "Home", "Font", "Ctrl+Shift+="), c("script.sub", "Subscript", "Home", "Font", "Ctrl+="), c("font.name", "Font", "Home", "Font", ""),
+    c("highlight.yellow", "Yellow", "Home", "Highlight", ""), c("highlight.green", "Green", "Home", "Highlight", ""), c("highlight.cyan", "Cyan", "Home", "Highlight", ""), c("highlight.pink", "Pink", "Home", "Highlight", ""), c("highlight.none", "No Highlight", "Home", "Highlight", ""),
+    c("para.before", "Space Above", "Home", "Spacing", ""), c("para.after", "Space Below", "Home", "Spacing", ""),
+    c("page.break", "Page Break", "Layout", "Page", "Ctrl+Enter"), c("doc.props", "Properties", "Layout", "Page", ""),
+    c("date.iso", "2026-11-25", "Insert", "Date & Time", ""), c("date.ko", "2026년 11월 25일", "Insert", "Date & Time", ""), c("date.kolong", "Date with weekday", "Insert", "Date & Time", ""), c("time.24", "Time 15:07", "Insert", "Date & Time", ""), c("time.ko", "Time 오후 3시", "Insert", "Date & Time", ""),
+    c("view.fitwidth", "Fit Width", "View", "Zoom", ""), c("view.fitpage", "Fit Page", "View", "Zoom", ""), c("file.pdf", "Export PDF", "File", "Export", ""),
 ];
 /// Fuzzy (subsequence) search over command titles, best match first.
 pub fn search(q: &str) -> Vec<&'static Command> {
@@ -72,6 +79,9 @@ pub fn exec(e: &mut Editor, id: &str) -> bool {
         "align.right" => e.set_align(Align::Right), "align.justify" => e.set_align(Align::Justify),
         "style.normal" => e.set_style(Style::Normal), "style.title" => e.set_style(Style::Title), "style.h1" => e.set_style(Style::H1),
         "style.h2" => e.set_style(Style::H2), "style.h3" => e.set_style(Style::H3), "style.quote" => e.set_style(Style::Quote), "style.code" => e.set_style(Style::Code),
+        "script.super" => e.toggle_script(1), "script.sub" => e.toggle_script(2), "page.break" => e.toggle_page_break(),
+        "highlight.yellow" => e.set_highlight(Some(0xFFFF00)), "highlight.green" => e.set_highlight(Some(0x92D050)), "highlight.cyan" => e.set_highlight(Some(0x00E5FF)), "highlight.pink" => e.set_highlight(Some(0xFF9BD2)), "highlight.none" => e.set_highlight(None),
+        "date.iso" | "date.ko" | "date.kolong" | "time.24" | "time.ko" => { let kind = match id { "date.iso" => "iso", "date.ko" => "ko", "date.kolong" => "kolong", "time.24" => "time24", _ => "ktime" }; e.insert(&omni_common::clock::format(kind, omni_common::clock::now())); }
         "fmt.clear" => e.clear_formatting(), "chars.wider" => e.change_char_spacing(2), "chars.tighter" => e.change_char_spacing(-2),
         "spacing.1" => e.set_line_spacing(None), "spacing.15" => e.set_line_spacing(Some(150)), "spacing.2" => e.set_line_spacing(Some(200)),
         "link.remove" => e.set_link(None), "toc.insert" => { e.insert_toc(); } "table.sum" => { e.table_sum_row(); }
@@ -107,6 +117,8 @@ pub fn icon(id: &str) -> &'static str {
         "edit.pasteplain" => "paste_plain", "fmt.clear" => "clear_fmt", "chars.wider" | "chars.tighter" => "tracking", "spacing.1" | "spacing.15" | "spacing.2" => "line_spacing",
         "link.set" | "link.remove" => "link", "insert.symbol" => "symbols", "toc.insert" => "toc", "table.sum" => "sigma", "page.a4" | "page.a5" | "page.b5" | "page.letter" | "page.legal" => "paper", "page.portrait" | "page.landscape" => "rotate",
         "page.margin.15" | "page.margin.25" | "page.margin.35" => "margins", "header.edit" => "header", "footer.edit" => "footer", "view.manuscript" => "manuscript",
+        "script.super" => "superscript", "script.sub" => "subscript", "font.name" => "fontname", "highlight.yellow" | "highlight.green" | "highlight.cyan" | "highlight.pink" | "highlight.none" => "highlight", "para.before" | "para.after" => "line_spacing",
+        "page.break" => "pagebreak", "doc.props" => "info", "date.iso" | "date.ko" | "date.kolong" => "date", "time.24" | "time.ko" => "time", "view.fitwidth" => "fit_width", "view.fitpage" => "fit_page", "file.pdf" => "pdf",
         "view.zoomin" => "zoom_in", "view.zoomout" => "zoom_out", "view.ribbon" => "collapse", "palette.open" => "search",
         _ => "",
     }

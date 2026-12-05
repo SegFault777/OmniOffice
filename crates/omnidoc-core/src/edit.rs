@@ -344,6 +344,8 @@ impl Editor { pub fn can_undo(&self) -> bool { !self.undo.is_empty() } pub fn ca
 fn parse_num(t: &str) -> Option<f64> { let c: String = t.chars().filter(|c| !c.is_whitespace() && *c != ',').collect(); if c.is_empty() { None } else { c.parse::<f64>().ok().filter(|v| v.is_finite()) } }
 fn show_num(v: f64) -> String { if v.fract() == 0.0 && v.abs() < 1e15 { format!("{}", v as i64) } else { let s = format!("{:.2}", v); s.trim_end_matches('0').trim_end_matches('.').to_string() } }
 impl Editor {
+    /// Font family of the text at the cursor (None = default font).
+    pub fn font_at_cursor(&self) -> Option<String> { self.fmt_at(self.cur).font }
     /// Hyperlink target of the character at `p`.
     pub fn link_at(&self, p: Pos) -> Option<String> {
         let para = self.doc.paras.get(p.0)?; let mut n = 0;
@@ -404,4 +406,20 @@ impl Editor {
         self.doc.paras.insert(e + 1, Para { table: true, runs: vec![Run { text: cells.join("\t"), bold: true, ..Default::default() }], ..Default::default() });
         self.cur = (e + 1, 0); self.anchor = None; true
     }
+}
+
+// ---------- build 202649a: script, highlight, font, paragraph spacing, page break, properties, date and time ----------
+impl Editor {
+    /// Superscript (`1`) or subscript (`2`) for the selection or the next typed text; applying the same one again turns it off.
+    pub fn toggle_script(&mut self, which: u8) { let cur = self.fmt_at(self.cur).script; self.with_run(|r| r.script = if cur == which { 0 } else { which }); }
+    /// Marker colour behind the text (None removes it).
+    pub fn set_highlight(&mut self, c: Option<u32>) { self.with_run(|r| r.highlight = c); }
+    /// Font family of the selection or of the next typed text (None = default font).
+    pub fn set_font(&mut self, name: Option<String>) { let n = name.filter(|n| !n.trim().is_empty()).map(|n| n.trim().to_string()); self.with_run(|r| r.font = n.clone()); }
+    /// Space above / below the selected paragraphs, in points (0 removes it).
+    pub fn set_space_before(&mut self, pt: u16) { self.snap(false); let (a, b) = self.para_span(); for p in &mut self.doc.paras[a..=b] { p.before = Some(pt.min(600)).filter(|v| *v > 0); } }
+    pub fn set_space_after(&mut self, pt: u16) { self.snap(false); let (a, b) = self.para_span(); for p in &mut self.doc.paras[a..=b] { p.after = Some(pt.min(600)).filter(|v| *v > 0); } }
+    /// Start the current paragraph on a new page / take that back.
+    pub fn toggle_page_break(&mut self) { self.snap(false); let (a, b) = self.para_span(); let on = !self.doc.paras[a].page_break; for p in &mut self.doc.paras[a..=b] { p.page_break = on; } }
+    pub fn set_props(&mut self, props: Props) { if props != self.doc.props { self.snap(false); self.doc.props = props; } }
 }

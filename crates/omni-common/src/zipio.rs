@@ -2,6 +2,8 @@
 //! ZIP reader (stored + deflate via miniz_oxide) and stored-only writer.
 fn r16(p: &[u8]) -> usize { p[0] as usize | (p[1] as usize) << 8 }
 fn r32(p: &[u8]) -> usize { r16(p) | r16(&p[2..]) << 16 }
+/// Largest entry we are willing to inflate (protects against decompression bombs).
+pub const MAX_ENTRY: usize = 256 << 20;
 /// Ok(None) when the entry does not exist.
 pub fn read(z: &[u8], name: &str) -> Result<Option<Vec<u8>>, String> {
     let e = (0..z.len().saturating_sub(21)).rev().find(|&i| r32(&z[i..]) == 0x06054b50).ok_or("not a zip file")?;
@@ -10,9 +12,10 @@ pub fn read(z: &[u8], name: &str) -> Result<Option<Vec<u8>>, String> {
         if p + 46 > z.len() || r32(&z[p..]) != 0x02014b50 { return Err("corrupt zip directory".into()); }
         let (m, cs, fl, el, cl, lh) = (r16(&z[p + 10..]), r32(&z[p + 20..]), r16(&z[p + 28..]), r16(&z[p + 30..]), r16(&z[p + 32..]), r32(&z[p + 42..]));
         if z.get(p + 46..p + 46 + fl) == Some(name.as_bytes()) {
-            let d = lh + 30 + r16(&z[lh + 26..]) + r16(&z[lh + 28..]);
-            let raw = z.get(d..d + cs).ok_or("truncated zip")?;
-            return match m { 0 => Ok(Some(raw.to_vec())), 8 => miniz_oxide::inflate::decompress_to_vec(raw).map(Some).map_err(|_| "inflate failed".into()), _ => Err("unsupported compression".into()) };
+            let lo = z.get(lh + 26..lh + 30).ok_or("corrupt zip entry")?; // a bad local header offset must be an error, not a panic
+            let d = lh + 30 + r16(lo) + r16(&lo[2..]);
+            let raw = z.get(d..d.checked_add(cs).ok_or("truncated zip")?).ok_or("truncated zip")?;
+            return match m { 0 => Ok(Some(raw.to_vec())), 8 => miniz_oxide::inflate::decompress_to_vec_with_limit(raw, MAX_ENTRY).map(Some).map_err(|_| "inflate failed or entry too large".into()), _ => Err("unsupported compression".into()) };
         }
         p += 46 + fl + el + cl;
     }
@@ -54,7 +57,7 @@ impl Writer {
 }
 
 /// Inflate a raw deflate stream (used by HWP section streams).
-pub fn inflate_raw(d: &[u8]) -> Result<Vec<u8>, String> { miniz_oxide::inflate::decompress_to_vec(d).map_err(|_| "inflate failed".to_string()) }
+pub fn inflate_raw(d: &[u8]) -> Result<Vec<u8>, String> { miniz_oxide::inflate::decompress_to_vec_with_limit(d, MAX_ENTRY).map_err(|_| "inflate failed or data too large".to_string()) }
 #[cfg(test)]
 mod tests { use super::*;
     #[test] fn raw_deflate_roundtrip() { let src: Vec<u8> = (0..5000u32).map(|i| (i * 7 % 251) as u8).collect(); let z = miniz_oxide::deflate::compress_to_vec(&src, 6); assert_eq!(inflate_raw(&z).unwrap(), src); }

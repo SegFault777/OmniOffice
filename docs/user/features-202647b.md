@@ -1,3 +1,5 @@
+<p align="right"><img src="../../assets/logo/OmniOfficeWord.png" alt="OmniOffice" width="120"></p>
+
 # OmniOffice 202647b (0.6.0): what is new
 
 Status: implemented and covered by automated tests unless marked "not yet".
@@ -10,6 +12,7 @@ Status: implemented and covered by automated tests unless marked "not yet".
 
 ## OmniCel
 - Opens and saves `.xlsx` (formulas, formats, widths, freeze panes) next to `.omc` and `.csv`.
+- Column widths from the file (xlsx, omc) are shown in the grid.
 - Several sheets with a sheet tab bar and "+" to add a sheet.
 - View > Freeze Panes / Freeze Top Row / Freeze First Column (kept in .omc and .xlsx).
 - Data > Filter: type a value to show only the rows whose cell in the selected column equals it (the header row stays); Data > Show All undoes it.

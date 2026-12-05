@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Default, Clone)]
-struct St { name: String, based: Option<String>, outline: Option<u32>, b: bool, i: bool, u: bool, jc: Option<Align> }
+struct St { name: String, based: Option<String>, outline: Option<u32>, b: bool, i: bool, u: bool, jc: Option<Align>, num: Option<(String, u32)> }
 fn on(a: &[(String, String)]) -> bool { !matches!(attr(a, "val"), Some("0") | Some("false") | Some("none")) }
 fn align(v: Option<&str>) -> Align { match v { Some("center") => Align::Center, Some("right") | Some("end") => Align::Right, Some("both") | Some("distribute") => Align::Justify, _ => Align::Left } }
 
@@ -25,6 +25,9 @@ fn parse_styles(x: &str) -> HashMap<String, St> {
             "b" if in_rpr => if let Some(c) = cur.as_mut() { c.1.b = on(&a); }, "i" if in_rpr => if let Some(c) = cur.as_mut() { c.1.i = on(&a); },
             "u" if in_rpr => if let Some(c) = cur.as_mut() { c.1.u = on(&a); },
             "jc" if in_ppr => if let Some(c) = cur.as_mut() { c.1.jc = Some(align(attr(&a, "val"))); },
+            // list formatting defined by the style itself ("List Bullet", "List Number", ...)
+            "numId" if in_ppr => if let Some(c) = cur.as_mut() { let l = c.1.num.as_ref().map_or(0, |n| n.1); c.1.num = Some((attr(&a, "val").unwrap_or("").to_string(), l)); },
+            "ilvl" if in_ppr => if let Some(c) = cur.as_mut() { let id = c.1.num.as_ref().map_or(String::new(), |n| n.0.clone()); c.1.num = Some((id, attr(&a, "val").and_then(|v| v.parse().ok()).unwrap_or(0))); },
             _ => {} },
         Ev::End(n) => match n.as_str() { "rPr" => in_rpr = false, "pPr" => in_ppr = false, "style" => if let Some((id, s)) = cur.take() { m.insert(id, s); }, _ => {} },
         _ => {} } }
@@ -67,14 +70,14 @@ pub fn read(d: &[u8]) -> Result<Doc, String> {
     let (mut out, mut stack, mut r, mut hidden) = (Vec::<Para>::new(), Vec::<Para>::new(), Run::default(), false);
     let (mut in_t, mut in_rpr, mut in_ppr, mut skip, mut pf) = (false, false, false, 0usize, (false, false, false));
     let (mut tbl, mut row, mut cell) = (0usize, Vec::<Vec<Run>>::new(), Vec::<Run>::new());
-    let (mut num_id, mut num_lvl, mut counters) = (String::new(), 0u32, HashMap::<(String, u32), u32>::new());
+    let (mut num_id, mut num_lvl, mut counters) = (String::new(), 0u32, HashMap::<(String, u32), u32>::new()); let mut style_num: Option<(String, u32)> = None;
     let (mut cur_link, mut page, mut hdr_rid, mut ftr_rid) = (None::<String>, Page::A4, None::<String>, None::<String>);
     for ev in xml::parse(&String::from_utf8_lossy(&x)) {
         if skip > 0 { match &ev { Ev::Start(n, _) if n == "Fallback" => skip += 1, Ev::End(n) if n == "Fallback" => skip -= 1, _ => {} } continue; }
         match ev {
             Ev::Start(n, a) => match n.as_str() {
                 "Fallback" => skip = 1,
-                "p" => { stack.push(Para::default()); pf = (false, false, false); num_id.clear(); num_lvl = 0; }
+                "p" => { stack.push(Para::default()); pf = (false, false, false); num_id.clear(); num_lvl = 0; style_num = None; }
                 "pPr" => in_ppr = true, "rPr" => in_rpr = true, "t" => in_t = true,
                 "hyperlink" => cur_link = attr(&a, "id").and_then(|id| rels.get(id).cloned()).filter(|u| !u.is_empty()),
                 "r" => { r = Run { bold: pf.0, italic: pf.1, underline: pf.2, link: cur_link.clone(), ..Default::default() }; hidden = false; }
@@ -82,10 +85,17 @@ pub fn read(d: &[u8]) -> Result<Doc, String> {
                 "pgMar" => if let Some(m) = attr(&a, "top").and_then(|v| v.parse::<f64>().ok()) { page.margin_mm = (m.abs() * 25.4 / 1440.).round() as u16; },
                 "headerReference" if hdr_rid.is_none() && attr(&a, "type").map_or(true, |t| t == "default") => hdr_rid = attr(&a, "id").map(String::from),
                 "footerReference" if ftr_rid.is_none() && attr(&a, "type").map_or(true, |t| t == "default") => ftr_rid = attr(&a, "id").map(String::from),
-                "spacing" if in_rpr => if let Some(v) = attr(&a, "val").and_then(|v| v.parse::<i32>().ok()) { r.spacing = Some((v / 10).clamp(-10, 40) as i8).filter(|x| *x != 0); },
-                "spacing" if in_ppr => if let (Some(l), true) = (attr(&a, "line").and_then(|v| v.parse::<u32>().ok()), attr(&a, "lineRule").map_or(true, |r| r == "auto")) { if let Some(p) = stack.last_mut() { p.spacing = Some((l * 100 / 240).clamp(50, 500) as u16); } },
+                "vertAlign" if in_rpr => r.script = match attr(&a, "val") { Some("superscript") => 1, Some("subscript") => 2, _ => 0 },
+            "highlight" if in_rpr => r.highlight = attr(&a, "val").and_then(highlight_color),
+            "shd" if in_rpr => if let Some(f) = attr(&a, "fill").filter(|f| *f != "auto").and_then(|f| u32::from_str_radix(f, 16).ok()) { r.highlight = Some(f); },
+            "rFonts" if in_rpr => r.font = attr(&a, "ascii").or_else(|| attr(&a, "hAnsi")).or_else(|| attr(&a, "eastAsia")).map(String::from).filter(|f| !f.is_empty()),
+            "spacing" if in_rpr => if let Some(v) = attr(&a, "val").and_then(|v| v.parse::<i32>().ok()) { r.spacing = Some((v / 10).clamp(-10, 40) as i8).filter(|x| *x != 0); },
+                "pageBreakBefore" if in_ppr => if let Some(p) = stack.last_mut() { p.page_break = true; },
+            "spacing" if in_ppr && (attr(&a, "before").is_some() || attr(&a, "after").is_some()) => { if let Some(p) = stack.last_mut() { p.before = attr(&a, "before").and_then(|v| v.parse::<u32>().ok()).map(|v| (v / 20).min(600) as u16).filter(|v| *v > 0); p.after = attr(&a, "after").and_then(|v| v.parse::<u32>().ok()).map(|v| (v / 20).min(600) as u16).filter(|v| *v > 0); }
+                if let (Some(l), true) = (attr(&a, "line").and_then(|v| v.parse::<u32>().ok()), attr(&a, "lineRule").map_or(true, |r| r == "auto")) { if let Some(p) = stack.last_mut() { p.spacing = Some((l * 100 / 240).clamp(50, 500) as u16); } } }
+            "spacing" if in_ppr => if let (Some(l), true) = (attr(&a, "line").and_then(|v| v.parse::<u32>().ok()), attr(&a, "lineRule").map_or(true, |r| r == "auto")) { if let Some(p) = stack.last_mut() { p.spacing = Some((l * 100 / 240).clamp(50, 500) as u16); } },
                 "pStyle" => if let Some(p) = stack.last_mut() {
-                    let id = attr(&a, "val").unwrap_or(""); p.style = para_style(&styles, id);
+                    let id = attr(&a, "val").unwrap_or(""); p.style = para_style(&styles, id); style_num = chain(&styles, id).iter().find_map(|s| s.num.clone());
                     for s in chain(&styles, id) { if let Some(j) = s.jc { p.align = j; break; } }
                     pf = if p.style == Style::Normal { chain(&styles, id).iter().fold((false, false, false), |f, s| (f.0 | s.b, f.1 | s.i, f.2 | s.u)) } else { (false, false, false) };
                 },
@@ -104,6 +114,7 @@ pub fn read(d: &[u8]) -> Result<Doc, String> {
                 _ => {} },
             Ev::End(n) => match n.as_str() {
                 "pPr" => { in_ppr = false;
+                    if num_id.is_empty() { if let Some((id, l)) = style_num.take() { num_id = id; num_lvl = l; } }
                     if let (false, Some(p)) = (num_id.is_empty() || num_id == "0", stack.last_mut()) {
                         let abs = nums.num.get(&num_id).cloned().unwrap_or_default(); let bullet = nums.fmt.get(&(abs, num_lvl)).map_or(true, |f| f == "bullet");
                         counters.retain(|k, _| k.0 != num_id || k.1 <= num_lvl); let c = counters.entry((num_id.clone(), num_lvl)).or_insert(0); *c += 1;
@@ -135,7 +146,15 @@ pub fn read(d: &[u8]) -> Result<Doc, String> {
     if out.is_empty() { out.push(Para::default()); }
     // Headers/footers: the default header/footer of the (last) section; PAGE fields become {page}.
     let part = |rid: Option<String>| rid.and_then(|id| rels.get(&id).cloned()).and_then(|t| zipio::read(d, &format!("word/{t}")).ok().flatten()).map(|b| part_text(&String::from_utf8_lossy(&b))).unwrap_or_default();
-    Ok(Doc { paras: out, header: part(hdr_rid), footer: part(ftr_rid), page })
+    let props = zipio::read(d, "docProps/core.xml").ok().flatten().map(|b| core_props(&String::from_utf8_lossy(&b))).unwrap_or_default();
+    Ok(Doc { paras: out, header: part(hdr_rid), footer: part(ftr_rid), page, props })
+}
+/// Word's fixed highlight colours.
+fn highlight_color(n: &str) -> Option<u32> { Some(match n { "yellow" => 0xFFFF00, "green" => 0x00FF00, "cyan" => 0x00FFFF, "magenta" => 0xFF00FF, "blue" => 0x0000FF, "red" => 0xFF0000, "darkBlue" => 0x000080, "darkCyan" => 0x008080, "darkGreen" => 0x008000, "darkMagenta" => 0x800080, "darkRed" => 0x800000, "darkYellow" => 0x808000, "darkGray" => 0x808080, "lightGray" => 0xC0C0C0, "black" => 0x000000, "white" => 0xFFFFFF, _ => return None }) }
+fn core_props(x: &str) -> Props {
+    let (mut p, mut cur) = (Props::default(), String::new());
+    for ev in xml::parse(x) { match ev { Ev::Start(n, _) => cur = n, Ev::Text(t) => match cur.as_str() { "title" => p.title.push_str(&t), "creator" => p.author.push_str(&t), "subject" => p.subject.push_str(&t), "keywords" => p.keywords.push_str(&t), _ => {} }, Ev::End(_) => cur.clear() } }
+    p
 }
 /// Text of a header/footer part, one line; PAGE fields (simple or complex) are written as "{page}".
 fn part_text(x: &str) -> String {
@@ -168,7 +187,9 @@ fn runs_xml(runs: &[Run], links: &mut Vec<String>) -> String {
     o
 }
 fn run_xml(r: &Run) -> String {
-    format!("<w:r><w:rPr>{}{}{}{}{}{}{}</w:rPr><w:t xml:space=\"preserve\">{}</w:t></w:r>", if r.bold { "<w:b/>" } else { "" }, if r.italic { "<w:i/>" } else { "" }, if r.underline { "<w:u w:val=\"single\"/>" } else { "" },
+    let font = r.font.as_ref().map_or(String::new(), |f| { let f = esc(f); format!("<w:rFonts w:ascii=\"{f}\" w:hAnsi=\"{f}\" w:eastAsia=\"{f}\"/>") });
+    let tail = format!("{}{}", r.highlight.map_or(String::new(), |c| format!("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{c:06X}\"/>")), match r.script { 1 => "<w:vertAlign w:val=\"superscript\"/>", 2 => "<w:vertAlign w:val=\"subscript\"/>", _ => "" });
+    format!("<w:r><w:rPr>{font}{}{}{}{}{}{}{}{tail}</w:rPr><w:t xml:space=\"preserve\">{}</w:t></w:r>", if r.bold { "<w:b/>" } else { "" }, if r.italic { "<w:i/>" } else { "" }, if r.underline { "<w:u w:val=\"single\"/>" } else { "" },
         if r.strike { "<w:strike/>" } else { "" }, r.color.map_or(String::new(), |c| format!("<w:color w:val=\"{c:06X}\"/>")), r.spacing.map_or(String::new(), |t| format!("<w:spacing w:val=\"{}\"/>", t as i32 * 10)), r.size.map_or(String::new(), |s| format!("<w:sz w:val=\"{}\"/><w:szCs w:val=\"{}\"/>", s as u32 * 2, s as u32 * 2)), esc(&r.text).replace('\t', "</w:t><w:tab/><w:t xml:space=\"preserve\">"))
 }
 pub fn write(d: &Doc) -> Vec<u8> {
@@ -194,7 +215,8 @@ pub fn write(d: &Doc) -> Vec<u8> {
         }
         body.push_str("<w:p><w:pPr>");
         body.push_str(match p.style { Style::Title => "<w:pStyle w:val=\"Title\"/>", Style::H1 => "<w:pStyle w:val=\"Heading1\"/>", Style::H2 => "<w:pStyle w:val=\"Heading2\"/>", Style::H3 => "<w:pStyle w:val=\"Heading3\"/>", Style::Quote => "<w:pStyle w:val=\"Quote\"/>", Style::Code => "<w:pStyle w:val=\"Code\"/>", _ => "" });
-        if let Some(s) = p.spacing { body.push_str(&format!("<w:spacing w:line=\"{}\" w:lineRule=\"auto\"/>", s as u32 * 240 / 100)); }
+        if p.page_break { body.push_str("<w:pageBreakBefore/>"); }
+        if p.spacing.is_some() || p.before.is_some() || p.after.is_some() { body.push_str(&format!("<w:spacing{}{}{}/>", p.before.map_or(String::new(), |v| format!(" w:before=\"{}\"", v as u32 * 20)), p.after.map_or(String::new(), |v| format!(" w:after=\"{}\"", v as u32 * 20)), p.spacing.map_or(String::new(), |s| format!(" w:line=\"{}\" w:lineRule=\"auto\"", s as u32 * 240 / 100)))); }
         body.push_str(match p.align { Align::Center => "<w:jc w:val=\"center\"/>", Align::Right => "<w:jc w:val=\"right\"/>", Align::Justify => "<w:jc w:val=\"both\"/>", _ => "" });
         body.push_str("</w:pPr>"); body.push_str(&runs_xml(&p.runs, &mut links)); body.push_str("</w:p>"); i += 1;
     }
@@ -220,7 +242,8 @@ pub fn write(d: &Doc) -> Vec<u8> {
     let mut z = zipio::Writer::new();
     z.add("[Content_Types].xml", format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Default Extension=\"png\" ContentType=\"image/png\"/><Default Extension=\"jpeg\" ContentType=\"image/jpeg\"/><Default Extension=\"gif\" ContentType=\"image/gif\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/><Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/><Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/>{ct_extra}</Types>").as_bytes());
     z.add("_rels/.rels", b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/></Relationships>");
-    z.add("docProps/core.xml", b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:creator>OmniDoc</dc:creator></cp:coreProperties>");
+    let pr = &d.props; let tag = |t: &str, v: &str| if v.is_empty() { String::new() } else { format!("<{t}>{}</{t}>", esc(v)) };
+    z.add("docProps/core.xml", format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">{}{}{}{}</cp:coreProperties>", tag("dc:title", &pr.title), tag("dc:subject", &pr.subject), tag("dc:creator", &pr.author), tag("cp:keywords", &pr.keywords)).as_bytes());
     z.add("word/_rels/document.xml.rels", rels.as_bytes()); z.add("word/styles.xml", styles.as_bytes());
     z.add("word/document.xml", format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:document {w}><w:body>{body}{sect}</w:body></w:document>").as_bytes());
     if has_h { z.add("word/header1.xml", hf("hdr", &d.header).as_bytes()); } if has_f { z.add("word/footer1.xml", hf("ftr", &d.footer).as_bytes()); }

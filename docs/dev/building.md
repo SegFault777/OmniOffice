@@ -1,3 +1,5 @@
+<p align="right"><img src="../../assets/logo/OmniOfficeWord.png" alt="OmniOffice" width="120"></p>
+
 # Building
 
 Requires a recent stable Rust (tested with 1.99). The first UI build downloads prebuilt Skia binaries.

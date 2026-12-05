@@ -15,9 +15,15 @@ pub struct Run { pub text: String, pub bold: bool, pub italic: bool, pub underli
     /// Hyperlink target (None = not a link).
     pub link: Option<String>,
     /// Character spacing in half points (None = normal); negative values condense.
-    pub spacing: Option<i8> }
+    pub spacing: Option<i8>,
+    /// 0 = normal, 1 = superscript, 2 = subscript.
+    pub script: u8,
+    /// Text highlight (marker) colour.
+    pub highlight: Option<u32>,
+    /// Font family name (None = the document's default font).
+    pub font: Option<String> }
 impl Run {
-    pub fn fmt_eq(&self, o: &Run) -> bool { self.bold == o.bold && self.italic == o.italic && self.underline == o.underline && self.strike == o.strike && self.size == o.size && self.color == o.color && self.link == o.link && self.spacing == o.spacing }
+    pub fn fmt_eq(&self, o: &Run) -> bool { self.bold == o.bold && self.italic == o.italic && self.underline == o.underline && self.strike == o.strike && self.size == o.size && self.color == o.color && self.link == o.link && self.spacing == o.spacing && self.script == o.script && self.highlight == o.highlight && self.font == o.font }
     pub fn plain(t: &str) -> Run { Run { text: t.into(), ..Default::default() } }
 }
 /// An embedded picture (PNG/JPEG/GIF bytes) with its pixel size.
@@ -27,7 +33,11 @@ pub struct Image { pub data: std::sync::Arc<Vec<u8>>, pub w: u32, pub h: u32, pu
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Para { pub style: Style, pub align: Align, pub runs: Vec<Run>, pub table: bool, pub image: Option<Image>,
     /// Line spacing in percent of the single spacing (None = style default).
-    pub spacing: Option<u16> }
+    pub spacing: Option<u16>,
+    /// Space above / below the paragraph in points.
+    pub before: Option<u16>, pub after: Option<u16>,
+    /// Start this paragraph on a new page.
+    pub page_break: bool }
 impl Para {
     pub fn plain(t: &str) -> Para { Para { runs: vec![Run::plain(t)], ..Default::default() } }
     pub fn text(&self) -> String { self.runs.iter().map(|r| r.text.as_str()).collect() }
@@ -80,8 +90,11 @@ impl Page {
 }
 /// A document. `header`/`footer` are single lines; `{page}` is replaced by the page number.
 #[derive(Clone, PartialEq, Debug)]
-pub struct Doc { pub paras: Vec<Para>, pub header: String, pub footer: String, pub page: Page }
-impl Default for Doc { fn default() -> Self { Doc { paras: vec![Para::default()], header: String::new(), footer: String::new(), page: Page::A4 } } }
+pub struct Doc { pub paras: Vec<Para>, pub header: String, pub footer: String, pub page: Page, pub props: Props }
+/// Document properties (File > Properties).
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Props { pub title: String, pub author: String, pub subject: String, pub keywords: String }
+impl Default for Doc { fn default() -> Self { Doc { paras: vec![Para::default()], header: String::new(), footer: String::new(), page: Page::A4, props: Props::default() } } }
 impl Doc {
     pub fn from_plain(s: &str) -> Doc {
         let mut p: Vec<Para> = s.replace("\r\n", "\n").split('\n').map(Para::plain).collect();

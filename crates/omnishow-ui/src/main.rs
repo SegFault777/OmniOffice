@@ -14,9 +14,9 @@ const TABS: [&str; 7] = ["File", "Home", "Insert", "Design", "Transitions", "Sli
 const SHAPE_TAB: &str = "Shape Format";
 const CMDS: &[Cmd] = &[
     c("file.new", "New", "note_add", "File", "File"), c("file.open", "Open", "folder_open", "File", "File"), c("file.save", "Save", "save", "File", "File"),
-    c("file.saveas", "Save As", "save_as", "File", "File"), c("file.import", "Import Outline", "import", "File", "Import"), c("file.exportpng", "Export PNG", "export_png", "File", "Export"),
+    c("file.saveas", "Save As", "save_as", "File", "File"), c("file.import", "Import Outline", "import", "File", "Import"), c("file.exportpng", "Export PNG", "export_png", "File", "Export"), c("file.pdf", "Export PDF", "pdf", "File", "Export"),
     c("edit.undo", "Undo", "undo", "Home", "Undo"), c("edit.redo", "Redo", "redo", "Home", "Undo"),
-    c("slide.new", "New Slide", "add_slide", "Home", "Slides"), c("slide.dup", "Duplicate", "content_copy", "Home", "Slides"), c("slide.del", "Delete", "delete", "Home", "Slides"),
+    c("slide.new", "New Slide", "add_slide", "Home", "Slides"), c("slide.dup", "Duplicate", "content_copy", "Home", "Slides"), c("slide.del", "Delete", "delete", "Home", "Slides"), c("slide.hide", "Hide Slide", "hide", "Home", "Slides"),
     c("slide.up", "Move Up", "arrow_up", "Home", "Slides"), c("slide.down", "Move Down", "arrow_down", "Home", "Slides"),
     c("layout.title", "Title", "layout_title", "Home", "Layout"), c("layout.content", "Content", "layout_content", "Home", "Layout"),
     c("layout.section", "Section", "layout_section", "Home", "Layout"), c("layout.blank", "Blank", "layout_blank", "Home", "Layout"),
@@ -24,9 +24,10 @@ const CMDS: &[Cmd] = &[
     c("shape.ellipse", "Ellipse", "ellipse", "Insert", "Shapes"), c("shape.line", "Line", "line", "Insert", "Shapes"),
     c("shape.roundrect", "Rounded Rectangle", "shape_round", "Insert", "Shapes"), c("shape.triangle", "Triangle", "shape_tri", "Insert", "Shapes"),
     c("shape.arrow", "Arrow", "shape_arrow", "Insert", "Shapes"), c("shape.star", "Star", "shape_star", "Insert", "Shapes"),
-    c("shape.image", "Picture", "image", "Insert", "Illustrations"), c("insert.numbers", "Slide Number", "slide_no", "Insert", "Header & Footer"),
+    c("shape.image", "Picture", "image", "Insert", "Illustrations"), c("insert.numbers", "Slide Number", "slide_no", "Insert", "Header & Footer"), c("insert.footer", "Footer", "footer", "Insert", "Header & Footer"), c("insert.date", "Date", "date", "Insert", "Header & Footer"),
     c("sf.theme", "Theme", "fill", SHAPE_TAB, "Fill"), c("sf.red", "Red", "fill", SHAPE_TAB, "Fill"), c("sf.blue", "Blue", "fill", SHAPE_TAB, "Fill"), c("sf.green", "Green", "fill", SHAPE_TAB, "Fill"), c("sf.gold", "Gold", "fill", SHAPE_TAB, "Fill"), c("sf.gray", "Gray", "fill", SHAPE_TAB, "Fill"),
     c("sf.front", "Bring Forward", "front", SHAPE_TAB, "Arrange"), c("sf.back", "Send Backward", "back", SHAPE_TAB, "Arrange"), c("sf.dup", "Duplicate", "content_copy", SHAPE_TAB, "Arrange"), c("sf.del", "Delete", "delete", SHAPE_TAB, "Arrange"),
+    c("sf.top", "Top", "al_top", SHAPE_TAB, "Align"), c("sf.middle", "Middle", "al_middle", SHAPE_TAB, "Align"), c("sf.bottom", "Bottom", "al_bottom", SHAPE_TAB, "Align"), c("sf.disth", "Distribute Horizontally", "dist_h", SHAPE_TAB, "Align"), c("sf.distv", "Distribute Vertically", "dist_v", SHAPE_TAB, "Align"),
     c("sf.left", "Left", "align_l", SHAPE_TAB, "Align"), c("sf.center", "Center", "align_c", SHAPE_TAB, "Align"), c("sf.right", "Right", "align_r", SHAPE_TAB, "Align"),
     c("theme.office", "Office", "palette", "Design", "Themes"), c("theme.ocean", "Ocean", "palette", "Design", "Themes"), c("theme.forest", "Forest", "palette", "Design", "Themes"),
     c("theme.sunset", "Sunset", "palette", "Design", "Themes"), c("theme.mono", "Mono Dark", "palette", "Design", "Themes"),
@@ -58,7 +59,7 @@ enum Field { Title, Bullet(usize), Notes, Shape(usize) }
 #[derive(Clone, Copy, PartialEq)]
 enum Mode { Normal, Sorter, Present }
 struct Show {
-    deck: Deck, path: Option<PathBuf>, cur: usize, focus: Field, mode: Mode, dirty: bool, toast: String, quit: bool, hover: (f32, f32), size: (f32, f32),
+    prompt: Option<String>, deck: Deck, path: Option<PathBuf>, cur: usize, focus: Field, mode: Mode, dirty: bool, toast: String, quit: bool, hover: (f32, f32), size: (f32, f32),
     hot: Vec<(Rect, String)>, fields: Vec<(Rect, Field)>, thumbs: Vec<Rect>, canvas: Rect, tab: &'static str, collapsed: bool, rscroll: f32, rwidth: f32, notes: bool, zoom: f32, tscroll: f32,
     undo: Vec<Deck>, redo: Vec<Deck>, typing: Option<(usize, Field)>, chrome: Chrome, tool: Tool, ink_color: u32, ink: std::collections::HashMap<usize, Vec<Stroke>>, inking: bool, ptr: (f32, f32),
     sel: Option<usize>, drag: Option<(usize, f32, f32)>, anim: Option<(Instant, usize)>, last_click: (Instant, usize), presenter: bool, started: Instant, prev_sel: Option<usize>, drag_pending: bool,
@@ -66,7 +67,7 @@ struct Show {
 impl Show {
     fn new() -> Self {
         let chrome = Chrome::new(ORANGE, config::config_dir().join("omnishow-qat.txt"), &["file.save", "edit.undo", "edit.redo", "show.begin"], &QAT_OPTIONS, "view.ribbon", &|l| cmd(l).is_some());
-        Show { deck: Deck::default(), path: None, cur: 0, focus: Field::Title, mode: Mode::Normal, dirty: false, toast: String::new(), quit: false, hover: (0., 0.), size: (1180., 760.), hot: vec![], fields: vec![], thumbs: vec![],
+        Show { prompt: None, deck: Deck::default(), path: None, cur: 0, focus: Field::Title, mode: Mode::Normal, dirty: false, toast: String::new(), quit: false, hover: (0., 0.), size: (1180., 760.), hot: vec![], fields: vec![], thumbs: vec![],
             canvas: Rect::new(0., 0., 1., 1.), tab: "Home", collapsed: false, rscroll: 0., rwidth: 0., notes: true, zoom: 1.0, tscroll: 0., undo: vec![], redo: vec![], typing: None, chrome, tool: Tool::Arrow, ink_color: 0xE53935, ink: Default::default(), inking: false, ptr: (-1., -1.),
             sel: None, drag: None, anim: None, last_click: (Instant::now(), usize::MAX), presenter: false, started: Instant::now(), prev_sel: None, drag_pending: false }
     }
@@ -84,16 +85,22 @@ impl Show {
         if let Some(f) = self.field() { f.push_str(t); } self.dirty = true;
     }
     fn open_file(&mut self) {
-        let Some(p) = rfd::FileDialog::new().add_filter("OmniShow / PowerPoint / Markdown", &["oms", "pptx", "md"]).pick_file() else { return };
+        let Some(p) = file_dialog(false).pick_file() else { return };
         let d = std::fs::read(&p).unwrap_or_default();
         match load_deck(&p, &d) {
-            Ok(d) => { self.deck = d; self.path = Some(p); self.cur = 0; self.dirty = false; self.undo.clear(); self.redo.clear(); self.sel = None; self.toast = "Opened".into() } Err(e) => self.toast = e }
+            Ok(d) => { self.deck = d; config::recent_add("omnishow", &p.to_string_lossy()); self.path = Some(p); self.cur = 0; self.dirty = false; self.undo.clear(); self.redo.clear(); self.sel = None; self.toast = "Opened".into() } Err(e) => self.toast = e }
     }
     fn save(&mut self, as_new: bool) {
-        if self.path.is_none() || as_new { self.path = rfd::FileDialog::new().add_filter("OmniShow", &["oms"]).add_filter("PowerPoint", &["pptx"]).add_filter("Markdown outline", &["md"]).set_file_name("deck.oms").save_file().or(self.path.take()); }
-        let Some(p) = self.path.clone() else { return };
-        let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default(); let b = match ext.as_str() { "md" => self.deck.to_markdown().into_bytes(), "pptx" => omnishow_core::pptx::write(&self.deck), _ => self.deck.to_oms() };
-        match std::fs::write(&p, b) { Ok(()) => { self.dirty = false; self.toast = "Saved".into(); let mut r = config::recent_load("omnishow"); config::recent_push(&mut r, &p.to_string_lossy(), 8); config::recent_save("omnishow", &r); } Err(e) => self.toast = e.to_string() }
+        if self.path.is_none() || as_new { self.path = file_dialog(true).set_file_name("deck.oms").save_file().or(self.path.take()); }
+        let Some(mut p) = self.path.clone() else { return };
+        let ext_of = |p: &PathBuf| p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let mut ext = ext_of(&p); if ext.is_empty() { p.set_extension("oms"); ext = "oms".into(); } // the "Documents" filter does not add an extension
+        let mut prefix = String::new();
+        let (bytes, notes) = match omnishow_core::open::save(&ext, &self.deck) { Ok(x) => x, Err(e) => { // formats that can only be read (.ppt, .pps, .pot, .dps): write .pptx instead
+            p.set_extension("pptx"); ext = "pptx".into(); prefix = format!("{e}. "); match omnishow_core::open::save(&ext, &self.deck) { Ok(x) => x, Err(e) => { self.toast = e; return; } } } };
+        self.path = Some(p.clone());
+        config::recent_add("omnishow", &p.to_string_lossy());
+        match std::fs::write(&p, bytes) { Ok(()) => { self.dirty = false; self.toast = format!("{prefix}Saved{}", if notes.is_empty() { String::new() } else { format!(" ({})", notes.join("; ")) }); let mut r = config::recent_load("omnishow"); config::recent_push(&mut r, &p.to_string_lossy(), 8); config::recent_save("omnishow", &r); } Err(e) => self.toast = e.to_string() }
     }
     fn import_outline(&mut self) {
         let Some(p) = rfd::FileDialog::new().pick_file() else { return };
@@ -103,7 +110,10 @@ impl Show {
             Err(e) => self.toast = e }
     }
     fn go(&mut self, d: i32) {
-        let n = (self.cur as i32 + d).clamp(0, self.deck.slides.len() as i32 - 1) as usize;
+        let last = self.deck.slides.len() as i32 - 1; let mut n = (self.cur as i32 + d).clamp(0, last);
+        if self.mode == Mode::Present && d != 0 { let st = d.signum(); while (0..=last).contains(&n) && self.deck.slides[n as usize].hidden { n += st; }
+            if !(0..=last).contains(&n) { return; } } // nothing visible further on: stay on this slide
+        let n = n as usize;
         if n != self.cur { self.anim = (self.deck.slides[n].transition != Transition::None).then(|| (Instant::now(), self.cur)); self.cur = n; }
     }
     fn add_shape(&mut self, k: ShapeKind) { self.snap(); let mut s = Shape::new(k); if k == ShapeKind::Line { s.h = 0.; s.w = 0.3; } let sl = self.slide(); sl.shapes.push(s); let i = sl.shapes.len() - 1; self.sel = Some(i); self.focus = Field::Shape(i); }
@@ -117,14 +127,16 @@ impl Show {
             "edit.redo" => if let Some(d) = self.redo.pop() { self.undo.push(std::mem::replace(&mut self.deck, d)); self.cur = self.cur.min(self.deck.slides.len() - 1); self.dirty = true; self.typing = None; },
             "slide.new" => { self.snap(); self.deck.slides.insert(self.cur + 1, Slide::default()); self.cur += 1; self.focus = Field::Title; }
             "slide.dup" => { self.snap(); let s = self.deck.slides[self.cur].clone(); self.deck.slides.insert(self.cur + 1, s); self.cur += 1; }
+            "slide.hide" => { self.snap(); let s = &mut self.deck.slides[self.cur]; s.hidden = !s.hidden; }
             "slide.del" => if n > 1 { self.snap(); self.deck.slides.remove(self.cur); self.cur = self.cur.min(self.deck.slides.len() - 1); self.sel = None; },
             "slide.up" => if self.cur > 0 { self.snap(); self.cur = self.deck.move_slide(self.cur, true); }, "slide.down" => if self.cur + 1 < n { self.snap(); self.cur = self.deck.move_slide(self.cur, false); },
             "shape.textbox" => self.add_shape(ShapeKind::TextBox), "shape.rect" => self.add_shape(ShapeKind::Rect), "shape.ellipse" => self.add_shape(ShapeKind::Ellipse), "shape.line" => self.add_shape(ShapeKind::Line),
             "shape.roundrect" => self.add_shape(ShapeKind::RoundRect), "shape.triangle" => self.add_shape(ShapeKind::Triangle), "shape.arrow" => self.add_shape(ShapeKind::Arrow), "shape.star" => self.add_shape(ShapeKind::Star),
             "tr.all" => { self.snap(); let t = self.deck.slides[self.cur].transition; for s in &mut self.deck.slides { s.transition = t; } }
-            "show.begin" => { self.reset_ink(); self.cur = 0; self.anim = None; self.presenter = false; self.mode = Mode::Present; } "show.current" => { self.reset_ink(); self.anim = None; self.presenter = false; self.mode = Mode::Present; }
+            "show.begin" => { self.reset_ink(); self.cur = self.deck.slides.iter().position(|x| !x.hidden).unwrap_or(0); self.anim = None; self.presenter = false; self.mode = Mode::Present; } "show.current" => { self.reset_ink(); self.anim = None; self.presenter = false; self.mode = Mode::Present; }
             "show.presenter" => { self.reset_ink(); self.anim = None; self.presenter = true; self.started = Instant::now(); self.mode = Mode::Present; }
-            "file.exportpng" => self.export_png(), "shape.image" => self.add_picture(), "insert.numbers" => { self.snap(); self.deck.numbers = !self.deck.numbers; }
+            "file.exportpng" => self.export_png(), "file.pdf" => self.export_pdf(), "shape.image" => self.add_picture(), "insert.numbers" => { self.snap(); self.deck.numbers = !self.deck.numbers; }
+            "insert.footer" => self.prompt = Some(self.deck.footer.clone()), "insert.date" => { self.snap(); self.deck.date = !self.deck.date; }
             "view.normal" => self.mode = Mode::Normal, "view.sorter" => self.mode = Mode::Sorter, "view.notes" => self.notes = !self.notes, "view.ribbon" => self.collapsed = !self.collapsed,
             "zoom.in" => self.zoom = (self.zoom + 0.1).min(1.0), "zoom.out" => self.zoom = (self.zoom - 0.1).max(0.4), "zoom.fit" => self.zoom = 1.0,
             "palette.open" => self.chrome.open_palette(),
@@ -143,6 +155,12 @@ impl Show {
             None => self.toast = "Unsupported image (PNG, JPEG and GIF are supported)".into(),
         }
     }
+    fn export_pdf(&mut self) {
+        let name = self.path.as_ref().and_then(|p| p.file_stem()).map_or("slides".to_string(), |s| s.to_string_lossy().into_owned());
+        let Some(p) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(format!("{name}.pdf")).save_file() else { return };
+        let shown = self.deck.slides.iter().filter(|s| !s.hidden).count();
+        self.toast = match render_pdf(&self.deck).map(|b| std::fs::write(&p, b)) { Some(Ok(())) => format!("Exported {shown} slides to PDF (hidden slides skipped)"), _ => "PDF export failed".into() };
+    }
     fn export_png(&mut self) {
         let Some(dir) = rfd::FileDialog::new().pick_folder() else { return };
         let mut n = 0; for i in 0..self.deck.slides.len() { if let Some(b) = render_png(&self.deck, i, 1920) { if std::fs::write(dir.join(format!("slide-{:02}.png", i + 1)), b).is_ok() { n += 1; } } }
@@ -156,7 +174,8 @@ impl Show {
             "front" | "back" => { let n = self.slide().restack(i, x == "front"); self.sel = Some(n); self.focus = Field::Shape(n); }
             "dup" => { let mut sh = self.slide().shapes[i].clone(); sh.x = (sh.x + 0.03).min(1. - sh.w); sh.y = (sh.y + 0.03).min(1. - sh.h); let sl = self.slide(); sl.shapes.push(sh); let n = sl.shapes.len() - 1; self.sel = Some(n); self.focus = Field::Shape(n); }
             "del" => { self.slide().shapes.remove(i); self.sel = None; self.focus = Field::Title; }
-            "left" | "center" | "right" => { let sh = &mut self.slide().shapes[i]; sh.x = match x { "left" => 0.02, "center" => (1. - sh.w) / 2., _ => 1. - sh.w - 0.02 }; }
+            "left" | "center" | "right" | "top" | "middle" | "bottom" => self.slide().align(i, x),
+            "disth" | "distv" => { if !self.slide().distribute(x == "disth") { self.toast = "Distribute needs at least three shapes".into(); } }
             _ => {}
         }
     }
@@ -169,7 +188,7 @@ impl Show {
         if let Some(t) = id.strip_prefix("theme.") { return Theme::parse(t) == Some(self.deck.theme); }
         if let Some(t) = id.strip_prefix("tr.") { return Transition::parse(t) == Some(s.transition) && id != "tr.all"; }
         if let Some(t) = id.strip_prefix("layout.") { return Layout::parse(t) == Some(s.layout); }
-        match id { "view.normal" => self.mode == Mode::Normal, "view.sorter" => self.mode == Mode::Sorter, "view.notes" => self.notes, "view.ribbon" => self.collapsed, "insert.numbers" => self.deck.numbers, _ => false }
+        match id { "view.normal" => self.mode == Mode::Normal, "view.sorter" => self.mode == Mode::Sorter, "view.notes" => self.notes, "view.ribbon" => self.collapsed, "insert.numbers" => self.deck.numbers, "insert.date" => self.deck.date, "slide.hide" => self.deck.slides.get(self.cur).map_or(false, |s| s.hidden), _ => false }
     }
     fn tabs(&self) -> Vec<Tab> {
         let mut names: Vec<&'static str> = TABS.to_vec(); if self.sel.is_some() { names.push(SHAPE_TAB); }
@@ -270,8 +289,22 @@ fn paint_slide(c: &Canvas, v: &View, s: &Slide, r: Rect) {
         }
         if v.edit && v.sel == Some(i) { stroke(c, sr.with_outset((3., 3.)), 0x2B7FFF, 2.); for (hx, hy) in [(sr.left, sr.top), (sr.right, sr.top), (sr.left, sr.bottom), (sr.right, sr.bottom)] { fill(c, Rect::new(hx - 4., hy - 4., hx + 4., hy + 4.), 0x2B7FFF); } }
     }
+    { let fc = if s.layout == Layout::Section { 0xFFFFFF } else { tc.text };
+      if !v.deck.footer.is_empty() { let f = &v.deck.footer; text(c, f, r.left + (w - measure(f, 16. * k, false)) / 2., r.bottom - 24. * k, 16. * k, false, fc); }
+      if v.deck.date { let d = omni_common::clock::format("iso", omni_common::clock::now()); text(c, &d, r.left + 40. * k, r.bottom - 24. * k, 16. * k, false, fc); } }
     if v.deck.numbers { let n = (v.idx + 1).to_string(); text(c, &n, r.right - 40. * k - measure(&n, 20. * k, false), r.bottom - 24. * k, 20. * k, false, if s.layout == Layout::Section { 0xFFFFFF } else { tc.text }); }
     c.restore();
+}
+/// Render the visible slides as a vector PDF (one 960x540 pt page per slide, text stays text).
+fn render_pdf(deck: &Deck) -> Option<Vec<u8>> {
+    let mut buf: Vec<u8> = vec![];
+    let mut doc = skia_safe::pdf::new_document(&mut buf, None);
+    for (idx, s) in deck.slides.iter().enumerate().filter(|(_, s)| !s.hidden) {
+        let mut page = doc.begin_page((960., 540.), None);
+        paint_slide(page.canvas(), &View { deck, idx, edit: false, focus: Field::Title, sel: None, border: false }, s, Rect::new(0., 0., 960., 540.));
+        doc = page.end_page();
+    }
+    doc.close(); Some(buf)
 }
 /// Render slide `idx` of the deck as a PNG of the given width (16:9).
 fn render_png(deck: &Deck, idx: usize, width: i32) -> Option<Vec<u8>> {
@@ -306,7 +339,7 @@ impl App for Show {
                 for (i, s) in self.deck.slides.clone().iter().enumerate() {
                     let y = top + 12. - self.tscroll + i as f32 * 118.; let r = Rect::new(26., y, 196., y + 95.6);
                     if y > h || y + 100. < top { self.thumbs.push(Rect::new(0., 0., 0., 0.)); continue; }
-                    self.draw_slide(c, s, r, i, false); text(c, &(i + 1).to_string(), 6., y + 14., 12., true, 0x555555);
+                    self.draw_slide(c, s, r, i, false); if s.hidden { dim_hidden(c, r); } text(c, &(i + 1).to_string(), 6., y + 14., 12., true, 0x555555);
                     if i == self.cur { stroke(c, r.with_outset((3., 3.)), ORANGE, 3.); } self.thumbs.push(r);
                 }
                 c.restore();
@@ -328,7 +361,7 @@ impl App for Show {
                 let cols = (((w - 40.) / 230.) as usize).max(1);
                 for (i, s) in self.deck.slides.clone().iter().enumerate() {
                     let (cx, cy) = ((i % cols) as f32, (i / cols) as f32); let r = Rect::new(30. + cx * 230., top + 24. + cy * 150. - self.tscroll, 30. + cx * 230. + 200., top + 24. + cy * 150. - self.tscroll + 112.5);
-                    self.draw_slide(c, s, r, i, false); text(c, &(i + 1).to_string(), r.left, r.bottom + 16., 12., true, 0x555555); if i == self.cur { stroke(c, r.with_outset((3., 3.)), ORANGE, 3.); } self.thumbs.push(r);
+                    self.draw_slide(c, s, r, i, false); if s.hidden { dim_hidden(c, r); } text(c, &(i + 1).to_string(), r.left, r.bottom + 16., 12., true, 0x555555); if i == self.cur { stroke(c, r.with_outset((3., 3.)), ORANGE, 3.); } self.thumbs.push(r);
                 }
             }
         }
@@ -341,10 +374,20 @@ impl App for Show {
             icon(c, ic, x + 3., h - 21., 18., 0x333333); if !lab.is_empty() { text(c, lab, x + 25., h - 8., 12., false, 0x333333); } self.hot.push((r, id.into())); x += bw + 4.;
         }
         let _ = x; { let mut hot = std::mem::take(&mut self.hot); chrome::zoom_bar(c, w, h, self.zoom, (0.4, 1.0), ORANGE, 0x333333, &|c, s, x, y, sz, b, col| text(c, s, x, y, sz, b, col), &mut hot); self.hot = hot; }
+        if let Some(t) = &self.prompt { let r = Rect::new(w / 2. - 260., 70., w / 2. + 260., 132.); rrect(c, r, 8., 0xFFFFFF); stroke(c, r, 0xC9CED6, 1.);
+            text(c, "Footer text for every slide (empty = none)   Enter: apply   Esc: cancel", r.left + 12., r.top + 22., 12.5, true, 0x222222);
+            text(c, &format!("{t}|"), r.left + 12., r.top + 48., 14., false, 0x222222); }
         self.chrome.draw_popups(c, w, h, &items, self.collapsed, hv, &|c, s, x, y, sz, b, col| text(c, s, x, y, sz, b, col), &mut self.hot);
     }
     fn key(&mut self, e: &KeyEvent, m: ModifiersState) {
         self.toast.clear();
+        if let Some(t) = self.prompt.as_mut() { // footer text input
+            match &e.logical_key {
+                Key::Named(NamedKey::Escape) => self.prompt = None,
+                Key::Named(NamedKey::Enter) => { let v = t.trim().to_string(); self.prompt = None; self.snap(); self.deck.footer = v; }
+                Key::Named(NamedKey::Backspace) => { t.pop(); }
+                _ => if let Some(x) = &e.text { if !x.chars().any(char::is_control) { t.push_str(x); } } }
+            return; }
         if self.mode == Mode::Present {
             if let Key::Character(k) = &e.logical_key { match k.to_lowercase().as_str() {
                 "p" => self.tool = Tool::Pen, "l" => self.tool = Tool::Laser, "d" => self.tool = Tool::Eraser, "a" => self.tool = Tool::Arrow, "e" => { self.ink.remove(&self.cur); }
@@ -382,7 +425,7 @@ impl App for Show {
             _ => if let Some(t) = &e.text { if !t.chars().any(char::is_control) { self.type_text(t); } },
         }
     }
-    fn text(&mut self, s: &str) { if self.mode != Mode::Present { if let Some((q, _)) = self.chrome.palette.as_mut() { q.push_str(s); } else { self.type_text(s); } } }
+    fn text(&mut self, s: &str) { if let Some(t) = self.prompt.as_mut() { t.push_str(s); return; } if self.mode != Mode::Present { if let Some((q, _)) = self.chrome.palette.as_mut() { q.push_str(s); } else { self.type_text(s); } } }
     fn moved(&mut self, x: f32, y: f32) {
         self.hover = (x, y);
         if self.mode == Mode::Present {
@@ -434,10 +477,13 @@ impl App for Show {
         if let Some((_, f)) = self.fields.iter().find(|(r, _)| inside(r, m)).cloned() { self.focus = f; self.sel = None; }
     }
 }
-/// Opens a deck by extension: .oms, .pptx, or a Markdown outline.
-fn load_deck(p: &std::path::Path, d: &[u8]) -> Result<Deck, String> {
-    match p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default().as_str() { "oms" => Deck::from_oms(d), "pptx" => omnishow_core::pptx::read(d), _ => Ok(Deck::from_markdown(&String::from_utf8_lossy(d))) }
+/// File dialog whose type list starts with "Documents" (every supported extension) followed by one entry per format.
+fn file_dialog(save: bool) -> rfd::FileDialog {
+    let all = if save { omnishow_core::open::write_exts() } else { omnishow_core::open::read_exts() }; let mut d = rfd::FileDialog::new().add_filter("Documents", &all);
+    for (ext, name, writable) in omnishow_core::open::FORMATS { if save && !*writable { continue; } d = d.add_filter(*name, &[*ext]); } d
 }
+/// Opens a deck by extension (see `omnishow_core::open`).
+fn load_deck(p: &std::path::Path, d: &[u8]) -> Result<Deck, String> { omnishow_core::open::load(&p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default(), d) }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut s = Show::new();
     if let Some(p) = std::env::args().nth(1) { let p = PathBuf::from(p); let d = std::fs::read(&p).unwrap_or_default(); if let Ok(d) = load_deck(&p, &d) { s.deck = d; s.path = Some(p); } }
@@ -451,9 +497,21 @@ mod tests {
     } use super::*;
     #[test] fn all_command_icons_exist() { for c in CMDS { assert!(has_icon(c.icon), "{} -> {}", c.id, c.icon); } for i in ["check", "dropdown", "search"] { assert!(has_icon(i)); } for q in QAT_OPTIONS { assert!(cmd(q).is_some()); } }
     #[test] fn every_tab_has_commands() { for t in TABS.iter().chain([SHAPE_TAB].iter()) { assert!(CMDS.iter().any(|c| c.tab == *t), "{t}"); } }
+    #[test] fn pdf_export_skips_hidden_slides() {
+        let mut d = Deck::default(); d.slides = vec![Slide { title: "Visible 한글".into(), ..Default::default() }, Slide { title: "Hidden".into(), hidden: true, ..Default::default() }, Slide { title: "Last".into(), ..Default::default() }];
+        let b = render_pdf(&d).expect("pdf"); assert_eq!(&b[..5], b"%PDF-"); let txt = String::from_utf8_lossy(&b); assert_eq!(txt.matches("/Type /Page\n").count().max(txt.matches("/Type/Page\n").count()) + txt.matches("/Type /Page ").count(), 2, "two pages");
+        if let Ok(f) = std::env::var("OMNI_PDF_OUT") { std::fs::write(f, &b).unwrap(); }
+    }
     #[test] fn png_export_renders_a_slide() {
         if skia_safe::FontMgr::default().count_families() == 0 { return; } // no system fonts on this machine
         let mut d = Deck::default(); d.slides[0].shapes.push(Shape::new(ShapeKind::Ellipse)); d.numbers = true;
         let b = render_png(&d, 0, 320).expect("png"); assert_eq!(omni_common::image::size(&b), Some((320, 180))); assert!(b.len() > 200);
     }
+}
+
+/// A hidden slide is shown washed out with a crossed-out corner mark in the slide list and the sorter.
+fn dim_hidden(c: &Canvas, r: Rect) {
+    let mut p = skia_safe::Paint::default(); p.set_color(skia_safe::Color::from_argb(150, 255, 255, 255)); c.draw_rect(r, &p);
+    let mut l = skia_safe::Paint::default(); l.set_anti_alias(true); l.set_style(skia_safe::PaintStyle::Stroke); l.set_stroke_width(2.); l.set_color(skia_safe::Color::from_rgb(0xC0, 0x39, 0x2B));
+    c.draw_line((r.left + 6., r.top + 6.), (r.left + 26., r.top + 22.), &l); c.draw_line((r.left + 6., r.top + 22.), (r.left + 26., r.top + 6.), &l);
 }

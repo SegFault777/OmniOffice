@@ -17,3 +17,6 @@ pub fn autosave_path(app: &str, ext: &str) -> PathBuf { config_dir().join("autos
 #[cfg(test)]
 mod tests { use super::*;
     #[test] fn recent() { let mut v = vec!["a".to_string(), "b".into()]; recent_push(&mut v, "b", 3); recent_push(&mut v, "c", 3); recent_push(&mut v, "d", 3); assert_eq!(v, ["d", "c", "b"]); } }
+
+/// Remember `path` as the most recently used file of `app` (keeps 8).
+pub fn recent_add(app: &str, path: &str) { let mut l = recent_load(app); recent_push(&mut l, path, 8); recent_save(app, &l); }

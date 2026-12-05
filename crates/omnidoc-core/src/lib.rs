@@ -2,10 +2,13 @@
 //! OmniDoc core: document model, editing engine, commands and format I/O.
 //! No GUI code lives here; the UI crate only renders and forwards input.
 pub mod cmd;
+pub mod docwrite;
 pub mod docx;
 pub mod edit;
+pub mod extra;
 pub mod formats;
 pub mod legacy;
+pub mod pdf;
 pub mod manuscript;
 pub mod model;
 pub mod spell;

@@ -83,8 +83,11 @@ pub fn write(deck: &Deck) -> Vec<u8> {
             id += 1;
         }
         if deck.numbers { sp.push_str(&format!("<p:sp><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"Slide Number\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr><p:spPr>{}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/></p:spPr><p:txBody><a:bodyPr wrap=\"square\" rtlCol=\"0\" anchor=\"b\"/><a:lstStyle/><a:p><a:pPr algn=\"r\"/><a:fld id=\"{{B6F15528-21DE-4FAA-801E-634DDDAF4B2B}}\" type=\"slidenum\"><a:rPr lang=\"en-US\" sz=\"2000\"><a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill></a:rPr><a:t>{i}</a:t></a:fld></a:p></p:txBody></p:sp>", xfrm(800. * PX, 480. * PX, 120. * PX, 40. * PX), hex(text_col))); }
+        let tbox = |id: usize, name: &str, x: f64, w: f64, algn: &str, txt: &str| format!("<p:sp><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"{name}\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr><p:spPr>{}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/></p:spPr><p:txBody><a:bodyPr wrap=\"square\" rtlCol=\"0\" anchor=\"b\"/><a:lstStyle/><a:p><a:pPr algn=\"{algn}\"/><a:r><a:rPr lang=\"en-US\" sz=\"1600\"><a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill></a:rPr><a:t>{}</a:t></a:r></a:p></p:txBody></p:sp>", xfrm(x * PX, 480. * PX, w * PX, 40. * PX), hex(text_col), esc(txt));
+        if !deck.footer.is_empty() { sp.push_str(&tbox(id + 1, "Footer", 300., 360., "ctr", &deck.footer)); }
+        if deck.date { let n = omni_common::clock::now(); sp.push_str(&tbox(id + 2, "Date", 40., 240., "l", &omni_common::clock::format("iso", n))); }
         let tr = match s.transition { Transition::None => String::new(), Transition::Fade => "<p:transition spd=\"med\"><p:fade/></p:transition>".into(), Transition::Push => "<p:transition spd=\"med\"><p:push dir=\"l\"/></p:transition>".into(), Transition::Wipe => "<p:transition spd=\"med\"><p:wipe dir=\"r\"/></p:transition>".into() };
-        z.add(&format!("ppt/slides/slide{i}.xml"), format!("{XML}<p:sld {NS}><p:cSld name=\"layout:{}\"><p:bg><p:bgPr><a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill><a:effectLst/></p:bgPr></p:bg><p:spTree>{GRP}{sp}</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>{tr}</p:sld>", s.layout.name(), hex(bg)).as_bytes());
+        z.add(&format!("ppt/slides/slide{i}.xml"), format!("{XML}<p:sld {NS}{}><p:cSld name=\"layout:{}\"><p:bg><p:bgPr><a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill><a:effectLst/></p:bgPr></p:bg><p:spTree>{GRP}{sp}</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>{tr}</p:sld>", if s.hidden { " show=\"0\"" } else { "" }, s.layout.name(), hex(bg)).as_bytes());
         z.add(&format!("ppt/slides/_rels/slide{i}.xml.rels"), rels(&srels.iter().map(|(a, b, c)| (a.as_str(), *b, c.as_str())).collect::<Vec<_>>()).as_bytes());
         let notes: String = if s.notes.is_empty() { "<a:p><a:endParaRPr lang=\"en-US\"/></a:p>".into() } else { s.notes.lines().map(|l| format!("<a:p><a:r><a:rPr lang=\"en-US\"/><a:t>{}</a:t></a:r></a:p>", esc(l))).collect() };
         z.add(&format!("ppt/notesSlides/notesSlide{i}.xml"), format!("{XML}<p:notes {NS}><p:cSld><p:spTree>{GRP}<p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Notes Placeholder 1\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr><p:ph type=\"body\" idx=\"1\"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>{notes}</p:txBody></p:sp></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:notes>").as_bytes());
@@ -117,7 +120,7 @@ pub fn read(d: &[u8]) -> Result<Deck, String> {
     // relationship ids of the slides in presentation order ("r:id" has local name "id", same as the numeric id: use the rel attribute list)
     let mut rids = vec![]; { let mut rest = pres.as_str(); while let Some(p) = rest.find("<p:sldId ") { let tag = &rest[p..rest[p..].find('>').map_or(rest.len(), |e| p + e)]; if let Some(r) = tag.split("r:id=\"").nth(1).and_then(|s| s.split('"').next()) { rids.push(r.to_string()); } rest = &rest[p + 9..]; } }
     for r in &rids { if let Some((_, p)) = prels.get(r) { order.push(p.clone()); } }
-    let (mut slides, mut numbers, mut bgs) = (vec![], false, vec![]);
+    let (mut slides, mut numbers, mut bgs) = (vec![], false, vec![]); let (mut footer, mut date) = (String::new(), false);
     for path in order {
         let Some(x) = zipio::read(d, &path).ok().flatten().map(|b| String::from_utf8_lossy(&b).into_owned()) else { continue };
         let rels = rel_map(d, &path); let mut sl = Slide::default();
@@ -137,6 +140,7 @@ pub fn read(d: &[u8]) -> Result<Deck, String> {
                 "srgbClr" if in_sp && in_sppr && !in_tx && cur.color.is_none() => cur.color = attr(&a, "val").and_then(|v| u32::from_str_radix(v, 16).ok()),
                 "blip" if in_sp => cur.embed = attr(&a, "embed").unwrap_or("").into(),
                 "p" if in_sp && in_tx => para.clear(), "t" if in_sp && in_tx => in_t = true, "br" if in_sp && in_tx => para.push(' '),
+                "sld" => sl.hidden = attr(&a, "show") == Some("0"),
                 "fade" => sl.transition = Transition::Fade, "push" => sl.transition = Transition::Push, "wipe" => sl.transition = Transition::Wipe,
                 _ => {} },
             Ev::Text(t) => if in_t { para.push_str(&t); },
@@ -147,6 +151,8 @@ pub fn read(d: &[u8]) -> Result<Deck, String> {
                     let pos = |c: &Sp| (c.off.0 / sw, c.off.1 / sh_, c.ext.0 / sw, c.ext.1 / sh_);
                     match (cur.kind, cur.ph.as_str()) {
                         _ if cur.name == "Slide Number" || cur.ph == "sldNum" => numbers = true,
+                        _ if cur.name == "Footer" || cur.ph == "ftr" => { if footer.is_empty() { footer = text.join(" "); } }
+                        _ if cur.name == "Date" || cur.ph == "dt" => date = true,
                         _ if cur.name == "Accent" || matches!(cur.ph.as_str(), "ftr" | "dt") => {}
                         ("sp", "title") | ("sp", "ctrTitle") => { sl.title = text.join(" "); if cur.ph == "ctrTitle" { sl.layout = Layout::Title; } }
                         ("sp", _) if cur.name == "Title" && cur.ph.is_empty() => sl.title = text.join(" "),
@@ -168,20 +174,20 @@ pub fn read(d: &[u8]) -> Result<Deck, String> {
     // The writer fills shapes with the theme accent when no colour is set; map it back to "theme default".
     let accent = theme.colors().accent;
     for sl in &mut slides { for sh in &mut sl.shapes { if sh.color == Some(accent) { sh.color = None; } } }
-    Ok(Deck { slides, theme, numbers })
+    Ok(Deck { slides, theme, numbers, footer, date })
 }
 #[cfg(test)]
 mod tests { use super::*;
     fn png() -> Vec<u8> { let mut p = vec![0x89, b'P', b'N', b'G', 13, 10, 26, 10, 0, 0, 0, 13, b'I', b'H', b'D', b'R']; p.extend(200u32.to_be_bytes()); p.extend(100u32.to_be_bytes()); p.extend([8, 6, 0, 0, 0]); p }
     #[test] fn roundtrip() {
-        let d = Deck { theme: Theme::Ocean, numbers: true, slides: vec![
-            Slide { title: "Hello 한글 & <you>".into(), bullets: vec!["one".into(), "둘".into()], notes: "say hi\nsecond line".into(), layout: Layout::Title, transition: Transition::Fade, shapes: vec![] },
-            Slide { title: "Shapes".into(), bullets: vec!["a".into()], layout: Layout::Content, transition: Transition::Push, notes: String::new(), shapes: vec![
+        let d = Deck { theme: Theme::Ocean, numbers: true, footer: "Footer 한글".into(), date: true, slides: vec![
+            Slide { hidden: false, title: "Hello 한글 & <you>".into(), bullets: vec!["one".into(), "둘".into()], notes: "say hi\nsecond line".into(), layout: Layout::Title, transition: Transition::Fade, shapes: vec![] },
+            Slide { hidden: false, title: "Shapes".into(), bullets: vec!["a".into()], layout: Layout::Content, transition: Transition::Push, notes: String::new(), shapes: vec![
                 Shape { text: "box".into(), color: Some(0x2E7D32), x: 0.5, y: 0.5, w: 0.25, h: 0.25, ..Shape::new(ShapeKind::RoundRect) }, Shape { x: 0.0625, ..Shape::new(ShapeKind::Star) },
                 Shape { text: "note".into(), ..Shape::new(ShapeKind::TextBox) }, Shape { h: 0.0, ..Shape::new(ShapeKind::Line) }, Shape::picture(png()).unwrap()] },
             Slide { title: "Part".into(), layout: Layout::Section, transition: Transition::Wipe, ..Default::default() }] };
         let back = read(&write(&d)).unwrap();
-        assert_eq!(back.slides.len(), 3); assert_eq!((back.theme, back.numbers), (Theme::Ocean, true));
+        assert_eq!(back.slides.len(), 3); assert_eq!((back.theme, back.numbers, back.footer.as_str(), back.date), (Theme::Ocean, true, "Footer 한글", true));
         for (a, b) in d.slides.iter().zip(&back.slides) { assert_eq!((&a.title, &a.bullets, &a.notes, a.layout, a.transition), (&b.title, &b.bullets, &b.notes, b.layout, b.transition)); assert_eq!(a.shapes.len(), b.shapes.len()); for (x, y) in a.shapes.iter().zip(&b.shapes) { assert_eq!((x.kind, &x.text, x.color, x.image.is_some()), (y.kind, &y.text, y.color, y.image.is_some())); assert!((x.x - y.x).abs() < 0.001 && (x.w - y.w).abs() < 0.001); } }
         assert!(read(b"junk").is_err());
     }

@@ -2,6 +2,7 @@
 //! Window shell shared by OmniCel, OmniShow and the launcher: winit window, CPU Skia surface, softbuffer present.
 mod icons;
 pub mod chrome;
+pub mod logo;
 pub mod ribbon;
 mod icons_data;
 pub use icons::{has_icon, icon};
@@ -55,7 +56,7 @@ pub trait App {
 pub fn run(mut app: impl App + 'static, title: &str) -> Result<(), Box<dyn std::error::Error>> {
     let el = EventLoop::new()?;
     #[allow(deprecated)]
-    let win = Arc::new(el.create_window(Window::default_attributes().with_title(title).with_inner_size(LogicalSize::new(1180., 760.)))?);
+    let win = Arc::new(el.create_window(Window::default_attributes().with_title(title).with_window_icon(logo::window_icon(logo::Logo::for_app(title))).with_inner_size(LogicalSize::new(1180., 760.)))?);
     win.set_ime_allowed(true);
     let ctx = softbuffer::Context::new(win.clone())?; let mut sb = softbuffer::Surface::new(&ctx, win.clone())?;
     let (mut mods, mut mouse) = (ModifiersState::empty(), (0f32, 0f32));

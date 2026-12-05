@@ -35,6 +35,11 @@ fn open_url(u: &str) {
     #[cfg(target_os = "macos")] { let _ = std::process::Command::new("open").arg(u).spawn(); }
     #[cfg(all(unix, not(target_os = "macos")))] { let _ = std::process::Command::new("xdg-open").arg(u).spawn(); }
 }
+/// File dialog whose type list starts with "Documents" (every supported extension) followed by one entry per format.
+fn file_dialog(save: bool) -> rfd::FileDialog {
+    let ok = |f: &(&str, &str, bool, bool)| if save { f.3 } else { f.2 }; let all: Vec<&str> = formats::FORMATS.iter().filter(|f| ok(f)).map(|f| f.0).collect();
+    let mut d = rfd::FileDialog::new().add_filter("Documents", &all); for f in formats::FORMATS.iter().filter(|f| ok(f)) { d = d.add_filter(f.1, &[f.0]); } d
+}
 fn draw_img(c: &skia_safe::Canvas, img: &Image, r: Rect) {
     IMGS.with(|m| { let mut m = m.borrow_mut(); let e = m.entry(Arc::as_ptr(&img.data) as usize).or_insert_with(|| SkImage::from_encoded(Data::new_copy(&img.data)));
         if let Some(i) = e { c.draw_image_rect(&*i, None, r, &Paint::default()); } });
@@ -49,7 +54,7 @@ fn squiggle(c: &skia_safe::Canvas, r: Rect) {
 struct App {
     ed: Editor, path: Option<PathBuf>, dark: bool, tab: &'static str, ribbon: bool, nav: bool, focus: bool, zoom: f32, scroll: f32, follow: bool,
     chrome: Chrome, symbols: Option<usize>, manuscript: bool, prompt: Option<(&'static str, String, String)>, find: Option<(String, String, bool, bool)>, preedit: String, mods: ModifiersState, mouse: (f32, f32), drag: bool,
-    toast: String, fc: FontCollection, hot: Vec<(Rect, String)>, lay: Vec<(Paragraph, f32)>, page_x: f32, view_h: f32, sf: f32, ime_pos: (f32, f32),
+    toast: String, fc: FontCollection, hot: Vec<(Rect, String)>, lay: Vec<(Paragraph, f32)>, page_x: f32, view_h: f32, win_w: f32, win_h: f32, sf: f32, ime_pos: (f32, f32),
     recent: Vec<String>, ctx: Option<(f32, f32)>, marks: bool, stats: bool, ribbon_scroll: f32, ribbon_w: f32, last_click: (Instant, (f32, f32), u8), last_autosave: Instant,
     spell: Option<Dict>, spell_on: bool, ctx_extra: Vec<String>,
 }
@@ -58,7 +63,7 @@ impl App {
         let mut fc = FontCollection::new(); fc.set_default_font_manager(FontMgr::default(), None);
         App { ed: Editor::new(Doc::default()), path: None, dark: false, tab: "Home", ribbon: true, nav: true, focus: false, zoom: 1.0, scroll: 0.0, follow: false,
             chrome: Chrome::new(0x2B579A, config::config_dir().join("omnidoc-qat.txt"), &["file.save", "edit.undo", "edit.redo"], &QAT_OPTIONS, "view.ribbon", &|l| cmd::COMMANDS.iter().any(|c| c.id == l)), symbols: None, manuscript: false, prompt: None, find: None, preedit: String::new(), mods: ModifiersState::empty(), mouse: (0., 0.), drag: false, toast: String::new(), fc, hot: vec![], lay: vec![],
-            page_x: 0., view_h: 0., sf: 1.0, ime_pos: (0., 0.),
+            page_x: 0., view_h: 0., win_w: 1280., win_h: 820., sf: 1.0, ime_pos: (0., 0.),
             recent: config::recent_load("omnidoc"), ctx: None, marks: false, stats: false, ribbon_scroll: 0., ribbon_w: 0., last_click: (Instant::now(), (0., 0.), 0), last_autosave: Instant::now(),
             spell: Dict::load_default(&[config::config_dir().join("dictionary.txt"), config::config_dir().join("omnidoc-user-dict.txt")]), spell_on: true, ctx_extra: vec![] }
     }
@@ -77,9 +82,15 @@ impl App {
         let mut b = ParagraphBuilder::new(&ps, &self.fc);
         let ink = self.th().ink; let colw = w / ncols.max(1) as f32; let mut cell_w = 0f32;
         let mut put = |b: &mut ParagraphBuilder, r: &Run, ul: bool| {
-            let px = r.size.map_or(size, |s| s as f32) * self.zoom * 1.333; let fcolor = r.color.unwrap_or(if r.link.is_some() { 0x0563C1 } else { ink });
+            let px0 = r.size.map_or(size, |s| s as f32) * self.zoom * 1.333; let px = if r.script != 0 { px0 * 0.65 } else { px0 }; let fcolor = r.color.unwrap_or(if r.link.is_some() { 0x0563C1 } else { ink });
             let mut t = TextStyle::new(); t.set_font_size(px); t.set_color(col(fcolor));
-            t.set_font_families(if p.style == Style::Code { MONO } else { FAMS });
+            match r.font.as_deref().filter(|n| !n.is_empty()) {
+                Some(n) if p.style != Style::Code => { let mut fam: Vec<&str> = vec![n]; fam.extend_from_slice(FAMS); t.set_font_families(&fam); }
+                _ => { t.set_font_families(if p.style == Style::Code { MONO } else { FAMS }); }
+            }
+            // superscript raises the smaller text, subscript lowers it (Skia: positive shift = down)
+            match r.script { 1 => { t.set_baseline_shift(-px0 * 0.38); } 2 => { t.set_baseline_shift(px0 * 0.12); } _ => {} }
+            if let Some(hc) = r.highlight { let mut bp = Paint::default(); bp.set_color(col(hc)); t.set_background_paint(&bp); }
             t.set_font_style(match (bold || r.bold, r.italic) { (true, true) => FontStyle::bold_italic(), (true, false) => FontStyle::bold(), (false, true) => FontStyle::italic(), _ => FontStyle::normal() });
             let mut deco = TextDecoration::NO_DECORATION; if r.underline || ul || r.link.is_some() { deco |= TextDecoration::UNDERLINE; } if r.strike { deco |= TextDecoration::LINE_THROUGH; }
             if deco != TextDecoration::NO_DECORATION { t.set_decoration_type(deco); t.set_decoration_color(col(fcolor)); }
@@ -124,8 +135,7 @@ impl App {
         (0, 0)
     }
     fn open(&mut self) {
-        let exts: Vec<&str> = formats::FORMATS.iter().filter(|f| f.2).map(|f| f.0).collect();
-        if let Some(p) = rfd::FileDialog::new().add_filter("Documents", &exts).pick_file() { self.open_path(p); }
+        if let Some(p) = file_dialog(false).pick_file() { self.open_path(p); }
     }
     fn open_path(&mut self, p: PathBuf) {
         let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
@@ -145,12 +155,12 @@ impl App {
     }
     fn save(&mut self, as_new: bool) {
         if self.path.is_none() || as_new {
-            let exts: Vec<&str> = formats::FORMATS.iter().filter(|f| f.3).map(|f| f.0).collect();
-            match rfd::FileDialog::new().add_filter("Documents", &exts).set_file_name("document.omd").save_file() { Some(p) => self.path = Some(p), None => return }
+            match file_dialog(true).set_file_name("document.omd").save_file() { Some(p) => self.path = Some(p), None => return }
         }
-        let p = self.path.clone().unwrap(); let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("omd").to_string();
+        let mut p = self.path.clone().unwrap(); if p.extension().is_none() { p.set_extension("omd"); self.path = Some(p.clone()); } // the "Documents" filter does not add an extension
+        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("omd").to_lowercase();
         match formats::save(&ext, &self.ed.doc).and_then(|d| std::fs::write(&p, d).map_err(|e| e.to_string())) {
-            Ok(()) => { self.ed.dirty = false; self.add_recent(&p); let _ = std::fs::remove_file(config::autosave_path("omnidoc", "omd")); self.toast = "Saved".into() } Err(e) => self.toast = e,
+            Ok(()) => { self.ed.dirty = false; self.add_recent(&p); let _ = std::fs::remove_file(config::autosave_path("omnidoc", "omd")); let w = formats::save_warnings(&ext, &self.ed.doc); self.toast = if w.is_empty() { "Saved".into() } else { format!("Saved ({})", w.join("; ")) } } Err(e) => self.toast = e,
         }
     }
     fn run(&mut self, id: &str) {
@@ -164,7 +174,15 @@ impl App {
             "insert.symbol" => self.symbols = if self.symbols.is_some() { None } else { Some(0) },
             "edit.pasteplain" => if let Ok(t) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) { self.ed.insert_plain(&t); },
             "link.set" => { let cur = self.ed.link_at(self.ed.cur).unwrap_or_else(|| "https://".into()); self.prompt = Some(("link", "Link address (empty = cancel)".into(), cur)); }
+            "file.pdf" => self.export_pdf(),
             "header.edit" => self.prompt = Some(("header", "Header text ({page} = page number)".into(), self.ed.doc.header.clone())),
+            "font.name" => { let cur = self.ed.font_at_cursor().unwrap_or_default(); self.prompt = Some(("font", "Font family (empty = default)".into(), cur)); }
+            "para.before" => { let v = self.ed.doc.paras.get(self.ed.cur.0).and_then(|p| p.before).unwrap_or(0); self.prompt = Some(("before", "Space before paragraph in points (0 = none)".into(), v.to_string())); }
+            "para.after" => { let v = self.ed.doc.paras.get(self.ed.cur.0).and_then(|p| p.after).unwrap_or(0); self.prompt = Some(("after", "Space after paragraph in points (0 = none)".into(), v.to_string())); }
+            "doc.props" => { let d = &self.ed.doc.props; self.prompt = Some(("props", "Title | Author | Subject | Keywords".into(), format!("{} | {} | {} | {}", d.title, d.author, d.subject, d.keywords))); }
+            "view.fitwidth" | "view.fitpage" => { let (pw, ph, _) = self.page_px(); let (w, h) = (self.win_w, self.win_h); let nav = if self.nav && !self.focus { 230. } else { 0. };
+                let zw = (w - nav - 48.) / pw.max(1.); let zh = (h - self.body_top() - 24. - 60.) / ph.max(1.);
+                self.zoom = (if id == "view.fitwidth" { zw } else { zw.min(zh) }).clamp(0.5, 3.); self.scroll = 0.; }
             "footer.edit" => self.prompt = Some(("footer", "Footer text ({page} = page number)".into(), self.ed.doc.footer.clone())),
             "view.manuscript" => { self.manuscript = !self.manuscript; self.toast = if self.manuscript { "Manuscript paper view (read only, Esc to leave)".into() } else { String::new() }; }
             "file.new" => { self.ed = Editor::new(Doc::default()); self.path = None; self.manuscript = false; }
@@ -183,7 +201,12 @@ impl App {
     fn apply_prompt(&mut self, kind: &str, t: &str) {
         match kind {
             "link" => if !t.is_empty() { let u = if t.contains(':') { t.to_string() } else { format!("https://{t}") }; self.ed.set_link(Some(u)); },
-            "header" => self.ed.set_header(t), "footer" => self.ed.set_footer(t), _ => {}
+            "header" => self.ed.set_header(t), "footer" => self.ed.set_footer(t),
+            "font" => self.ed.set_font(Some(t.to_string())),
+            "before" => if let Ok(v) = t.parse::<u16>() { self.ed.set_space_before(v); },
+            "after" => if let Ok(v) = t.parse::<u16>() { self.ed.set_space_after(v); },
+            "props" => { let mut it = t.split('|').map(|x| x.trim().to_string()); self.ed.set_props(omnidoc_core::model::Props { title: it.next().unwrap_or_default(), author: it.next().unwrap_or_default(), subject: it.next().unwrap_or_default(), keywords: it.next().unwrap_or_default() }); }
+            _ => {}
         }
     }
     fn key(&mut self, e: &KeyEvent) {
@@ -285,11 +308,61 @@ impl App {
         self.ctx = Some(self.mouse);
     }
     /// Page width, height and margin in CSS pixels (96 dpi) for the document's paper.
+    /// Pagination: page k occupies layout y in [k*stride, k*stride + pch]; a paragraph that would cross the bottom margin
+    /// moves to the next page (unless it is taller than a page), and a page-break paragraph starts a new page.
+    /// Fills `self.lay`; returns (page content height, page stride, page count) in pixels at the current zoom.
+    fn paginate(&mut self, inner: f32, pre: usize) -> (f32, f32, i32) {
+        let (_, ph_px, mg) = self.page_px(); let pch = (ph_px - 2. * mg) * self.zoom; let stride = ph_px * self.zoom;
+        self.lay.clear(); let mut y = 0.;
+        for i in 0..self.ed.doc.paras.len() {
+            let p = self.ed.doc.paras[i].clone();
+            let pa = self.build(&p, inner, (i == pre).then_some(self.ed.cur.1), self.ncols(i));
+            let next_page = |y: f32| ((y / stride).floor() + 1.) * stride;
+            if y % stride > pch { y = next_page(y); }
+            if p.page_break && i > 0 && y % stride > 1. { y = next_page(y); }
+            let mut bef = p.before.map_or(0., |v| v as f32 * 1.333 * self.zoom);
+            if pa.height() <= pch && y % stride > 1. && y % stride + bef + pa.height() > pch { y = next_page(y); bef = 0.; }
+            y += bef;
+            let hh = pa.height() + if p.table { 2. } else { 8. } * self.zoom + p.after.map_or(0., |v| v as f32 * 1.333 * self.zoom);
+            self.lay.push((pa, y)); y += hh;
+        }
+        (pch, stride, (((y - 1.).max(0.) / stride).floor() as i32 + 1).max(1))
+    }
+    /// Export the document as a vector PDF (A4 or the page setup size; text stays text). Laid out at 100 % in light colours.
+    fn export_pdf(&mut self) {
+        let name = self.path.as_ref().and_then(|p| p.file_stem()).map_or("document".to_string(), |s| s.to_string_lossy().into_owned());
+        let Some(path) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(format!("{name}.pdf")).save_file() else { return };
+        let (buf, pages) = self.render_pdf();
+        self.toast = match std::fs::write(&path, &buf) { Ok(()) => format!("Exported {pages} pages to PDF"), Err(e) => format!("PDF export failed: {e}") };
+    }
+    /// The PDF bytes and the page count.
+    fn render_pdf(&mut self) -> (Vec<u8>, i32) {
+        let (zoom0, dark0) = (self.zoom, self.dark); self.zoom = 1.; self.dark = false;
+        let (pw, ph, mg) = self.page_px(); let inner = pw - 2. * mg; let (_, stride, pages) = self.paginate(inner, usize::MAX);
+        let mut buf: Vec<u8> = vec![]; let hf = self.ui_font(11., false);
+        { let mut doc = skia_safe::pdf::new_document(&mut buf, None);
+          for k in 0..pages {
+            let mut page = doc.begin_page((pw * 0.75, ph * 0.75), None);
+            { let c = page.canvas(); c.scale((0.75, 0.75));
+              for (txt, yy) in [(&self.ed.doc.header, mg * 0.42), (&self.ed.doc.footer, ph - mg * 0.62)] { if txt.is_empty() { continue; }
+                  let s = txt.replace("{page}", &(k + 1).to_string()); let tw = hf.measure_str(&s, None).0; text(c, &hf, &s, (pw - tw) / 2., yy, 0x8A9099); }
+              for (i, (pa, ty)) in self.lay.iter().enumerate() {
+                  if *ty < k as f32 * stride - 1. || *ty >= (k + 1) as f32 * stride - 1. { continue; }
+                  let (ox, oy) = (mg, mg + ty - k as f32 * stride); let para = &self.ed.doc.paras[i]; pa.paint(c, (ox, oy));
+                  if para.table { let n = self.ncols(i); let colw = inner / n as f32; let mut lp = Paint::default(); lp.set_style(PaintStyle::Stroke); lp.set_stroke_width(1.); lp.set_color(col(0x9AA0A9));
+                      c.draw_rect(Rect::new(ox - 6., oy, ox + inner, oy + pa.height()), &lp); for j in 1..n { let vx = ox + j as f32 * colw - 7.; c.draw_line((vx, oy), (vx, oy + pa.height()), &lp); } }
+                  if let Some(img) = &para.image { if let Some(r) = pa.get_rects_for_range(0..1, RectHeightStyle::Max, RectWidthStyle::Tight).first() { draw_img(c, img, r.rect.with_offset((ox, oy))); } }
+              } }
+            doc = page.end_page();
+          }
+          doc.close(); }
+        self.zoom = zoom0; self.dark = dark0; (buf, pages)
+    }
     fn page_px(&self) -> (f32, f32, f32) { let p = self.ed.doc.page; let k = 96. / 25.4; (p.w_mm as f32 * k, p.h_mm as f32 * k, p.margin_mm as f32 * k) }
     /// Read-only view of the document on 20 x 10 manuscript paper (see `omnidoc_core::manuscript`).
     fn draw_manuscript(&mut self, c: &skia_safe::Canvas, w: f32, h: f32, top: f32, nav_w: f32, status_h: f32) -> usize {
         let t = self.th(); let rows = omnidoc_core::manuscript::layout(&self.ed.doc, omnidoc_core::manuscript::COLS); let (nc, nr) = (omnidoc_core::manuscript::COLS, omnidoc_core::manuscript::ROWS);
-        let cell = 30. * self.zoom; let (gw, gh, gap) = (nc as f32 * cell, nr as f32 * cell, 28.); let pages = omnidoc_core::manuscript::page_count(rows.len());
+        let cell = 30. * self.zoom; let (gw, gh, gap) = (nc as f32 * cell, nr as f32 * cell, 44.); let pages = omnidoc_core::manuscript::page_count(rows.len());
         let total = pages as f32 * (gh + gap) + 40.; self.view_h = h - top - status_h; self.scroll = self.scroll.clamp(0., (total - self.view_h).max(0.));
         self.page_x = nav_w + ((w - nav_w - gw) / 2.).max(0.);
         c.save(); c.clip_rect(Rect::new(nav_w, top, w, h - status_h), None, false);
@@ -298,7 +371,7 @@ impl App {
             let y0 = top + 16. - self.scroll + pg as f32 * (gh + gap); if y0 > h || y0 + gh < top { continue; }
             rrect(c, Rect::new(self.page_x - 10., y0 - 10., self.page_x + gw + 10., y0 + gh + 10.), 3., t.paper);
             for k in 0..=nc { let x = self.page_x + k as f32 * cell; c.draw_line((x, y0), (x, y0 + gh), &lp); } for k in 0..=nr { let y = y0 + k as f32 * cell; c.draw_line((self.page_x, y), (self.page_x + gw, y), &lp); }
-            let pf = self.ui_font(11., false); text(c, &pf, &format!("{} / {}", pg + 1, pages), self.page_x + gw - 40., y0 + gh + 22., 0x8A9099);
+            let pf = self.ui_font(11., false); text(c, &pf, &format!("{} / {}", pg + 1, pages), self.page_x + gw - 40., y0 + gh + 30., 0x8A9099);
             for r in 0..nr { let Some(row) = rows.get(pg * nr + r) else { break }; for (ci, s) in row.iter().enumerate() { if s.is_empty() { continue; }
                 let n = s.chars().count(); let px = if n > 1 { cell * 0.46 } else { cell * 0.66 }; let f = self.ui_font(px, false); let tw = f.measure_str(s, None).0;
                 text(c, &f, s, self.page_x + ci as f32 * cell + (cell - tw) / 2., y0 + r as f32 * cell + cell * 0.5 + px * 0.33, t.ink); } }
@@ -306,7 +379,9 @@ impl App {
         c.restore();
         pages
     }
-    fn page_hit(&self) -> (usize, usize) { self.hit(self.mouse.0 - self.page_x - self.page_px().2 * self.zoom, self.mouse.1 + self.scroll - self.body_top() - 40.) }
+    /// Distance from the top of the body area to the first content line: sheet offset (16) + the top margin.
+    fn pad(&self) -> f32 { 16. + self.page_px().2 * self.zoom }
+    fn page_hit(&self) -> (usize, usize) { self.hit(self.mouse.0 - self.page_x - self.page_px().2 * self.zoom, self.mouse.1 + self.scroll - self.body_top() - self.pad()) }
     fn body_top(&self) -> f32 { if self.focus { 0. } else { 36. + 28. + if self.ribbon { 84. } else { 0. } + if self.find.is_some() { 34. } else { 0. } } }
 }
 
@@ -315,7 +390,7 @@ fn text(c: &skia_safe::Canvas, f: &Font, s: &str, x: f32, y: f32, color: u32) { 
 
 impl App {
     fn draw(&mut self, c: &skia_safe::Canvas, w: f32, h: f32) {
-        let t = self.th(); self.hot.clear();
+        let t = self.th(); self.hot.clear(); self.win_w = w; self.win_h = h;
         c.clear(col(t.bg));
         let (f, fb) = (self.ui_font(12.5, false), self.ui_font(12.5, true));
         let top = self.body_top(); let nav_w = if self.nav && !self.focus { 230. } else { 0. }; let status_h = if self.focus { 0. } else { 24. };
@@ -323,23 +398,26 @@ impl App {
         let (pw_px, ph_px, mg) = self.page_px(); let page_w = (pw_px * self.zoom).min(w - nav_w - 24.).max(200.); self.page_x = nav_w + ((w - nav_w - page_w) / 2.).max(0.);
         let inner = page_w - 2. * mg * self.zoom;
         let pre = self.ed.cur.0;
-        self.lay.clear(); let mut y = 0.;
-        for (i, p) in self.ed.doc.paras.iter().enumerate() { let pa = self.build(p, inner, (i == pre).then_some(self.ed.cur.1), self.ncols(i)); let hh = pa.height() + if p.table { 2. } else { 8. } * self.zoom; self.lay.push((pa, y)); y += hh; }
-        let total = y + 80.; self.view_h = h - top - status_h;
-        if self.follow { let (_, cy, ch) = self.locate(self.ed.cur); let cy = cy + 40.; if cy < self.scroll { self.scroll = cy - 20. } else if cy + ch > self.scroll + self.view_h { self.scroll = cy + ch - self.view_h + 40. } self.follow = false; }
+        let (_pch, stride, pages) = self.paginate(inner, pre);
+        let total = pages as f32 * stride - 60.; /* sheet height = total + 60 */ self.view_h = h - top - status_h;
+        if self.follow { let (_, cy, ch) = self.locate(self.ed.cur); let cy = cy + self.pad(); if cy < self.scroll { self.scroll = cy - 20. } else if cy + ch > self.scroll + self.view_h { self.scroll = cy + ch - self.view_h + 40. } self.follow = false; }
         self.scroll = self.scroll.clamp(0., (total + 80. - self.view_h).max(0.));
         let mut st = (0f32, 1f32, 1i32); // (cursor y, page content height, page count) for the status bar
         if self.manuscript { st.2 = self.draw_manuscript(c, w, h, top, nav_w, status_h) as i32; } else {
         c.save(); c.clip_rect(Rect::new(nav_w, top, w, h - status_h), None, false);
         let page = Rect::new(self.page_x, top + 16. - self.scroll, self.page_x + page_w, top + 16. - self.scroll + total + 60.);
         rrect(c, page.with_outset((1., 1.)), 2., t.line); rrect(c, page, 2., t.paper);
-        { let hf = self.ui_font(11. * self.zoom, false); let cx = self.page_x + page_w / 2.;
-          for (txt, y) in [(&self.ed.doc.header, page.top + mg * self.zoom * 0.55), (&self.ed.doc.footer, page.bottom - mg * self.zoom * 0.4)] { if txt.is_empty() { continue; } let s = txt.replace("{page}", "1"); let tw = hf.measure_str(&s, None).0; text(c, &hf, &s, cx - tw / 2., y, 0x8A9099); } }
-        // page guides: content height of the paper (page height minus the margins at top and bottom)
-        let ph = (ph_px - 2. * mg) * self.zoom; let pages = (((total - 80.) / ph).ceil() as i32).max(1);
-        for k in 1..pages { let yy = top + 16. - self.scroll + 40. + k as f32 * ph; if yy > top && yy < h {
-            let mut p = Paint::default(); p.set_color(col(t.line)); c.draw_rect(Rect::new(self.page_x, yy - 1., self.page_x + page_w, yy + 1.), &p); text(c, &f, &format!("Page {}", k + 1), self.page_x + page_w - 70., yy - 5., 0x8A9099); } }
-        let (ox, oy) = (self.page_x + mg * self.zoom, top - self.scroll + 40.);
+        { // header and footer are repeated on every page ({page} = page number); guides mark the page boundaries
+          let hf = self.ui_font(11. * self.zoom, false); let cx = self.page_x + page_w / 2.; let mz = mg * self.zoom;
+          for k in 0..pages { let sheet_y = page.top + k as f32 * stride;
+            if sheet_y > h || sheet_y + stride < top { continue; }
+            for (txt, yy) in [(&self.ed.doc.header, sheet_y + mz * 0.42), (&self.ed.doc.footer, sheet_y + stride - mz * 0.62)] { if txt.is_empty() { continue; }
+                let s = txt.replace("{page}", &(k + 1).to_string()); let tw = hf.measure_str(&s, None).0; text(c, &hf, &s, cx - tw / 2., yy, 0x8A9099); }
+            if k >= 1 && sheet_y > top && sheet_y < h {
+                let mut p = Paint::default(); p.set_color(col(t.line)); c.draw_rect(Rect::new(self.page_x, sheet_y - 1., self.page_x + page_w, sheet_y + 1.), &p);
+                text(c, &f, &format!("Page {}", k + 1), self.page_x + page_w - 70., sheet_y + 6., 0x8A9099); } } }
+        let ph = stride;
+        let (ox, oy) = (self.page_x + mg * self.zoom, top - self.scroll + self.pad());
         if let Some((a, b)) = self.ed.range() {
             for i in a.0..=b.0 {
                 let tx = self.ed.doc.paras[i].text(); let (s, e) = (if i == a.0 { a.1 } else { 0 }, if i == b.0 { b.1 } else { tx.chars().count() });
@@ -475,7 +553,7 @@ impl App {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let el = EventLoop::new()?;
     #[allow(deprecated)]
-    let window = Arc::new(el.create_window(Window::default_attributes().with_title("OmniDoc").with_inner_size(LogicalSize::new(1280., 820.)))?);
+    let window = Arc::new(el.create_window(Window::default_attributes().with_title("OmniDoc").with_window_icon(omni_shell::logo::window_icon(omni_shell::logo::Logo::Doc)).with_inner_size(LogicalSize::new(1280., 820.)))?);
     window.set_ime_allowed(true); // Korean/Japanese/Chinese input
     let ctx = softbuffer::Context::new(window.clone())?;
     let mut sb = softbuffer::Surface::new(&ctx, window.clone())?;
@@ -535,5 +613,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn pdf_export_paginates_and_repeats_header() {
+        let mut a = App::new(); a.ed.doc.paras.clear(); for i in 0..90 { a.ed.doc.paras.push(Para::plain(&format!("Line {i} 한글"))); } a.ed.doc.header = "HeadX".into(); a.ed.doc.footer = "Foot {page}".into();
+        let (b, pages) = a.render_pdf(); assert!(pages >= 2); assert_eq!(&b[..5], b"%PDF-");
+        if let Ok(f) = std::env::var("OMNI_PDF_OUT") { std::fs::write(f, &b).unwrap(); }
+    }
     #[test] fn every_command_icon_exists() { for c in cmd::COMMANDS { let i = cmd::icon(c.id); assert!(i.is_empty() || omni_shell::has_icon(i), "{} -> {i}", c.id); } }
 }
