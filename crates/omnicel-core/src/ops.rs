@@ -81,6 +81,12 @@ impl Sheet {
         let (fr, fc) = self.freeze; let adj = |f: u32| if e.insert { if e.at < f { f + e.n } else { f } } else { f - (f.min(e.at + e.n) - f.min(e.at)) };
         self.freeze = if e.axis == Axis::Row { (adj(fr), fc) } else { (fr, adj(fc)) };
         for k in &mut self.cond { let (a, b) = if e.axis == Axis::Row { (k.range.0, k.range.2) } else { (k.range.1, k.range.3) }; if let Some((a2, b2)) = e.range(a, b) { if e.axis == Axis::Row { k.range.0 = a2; k.range.2 = b2; } else { k.range.1 = a2; k.range.3 = b2; } } }
+        // names, validations and the AutoFilter follow inserted / deleted rows and columns
+        let mv = |e: Edit, r: (u32, u32, u32, u32)| -> Option<(u32, u32, u32, u32)> { let (a, b) = if e.axis == Axis::Row { (r.0, r.2) } else { (r.1, r.3) }; let (a2, b2) = e.range(a, b)?; Some(if e.axis == Axis::Row { (a2, r.1, b2, r.3) } else { (r.0, a2, r.2, b2) }) };
+        let names = std::mem::take(&mut self.names); self.names = names.into_iter().filter_map(|(n, r)| mv(e, r).map(|r2| (n, r2))).collect();
+        let vals = std::mem::take(&mut self.validations); self.validations = vals.into_iter().filter_map(|mut v| { v.range = mv(e, v.range)?; Some(v) }).collect();
+        if let Some(mut f) = self.filter.take() { let old = f.hidden.clone(); self.hidden.retain(|r| !old.contains(r)); // the rows it hid are shown again and the criteria applied anew
+            if let Some(r2) = mv(e, f.range) { f.range = r2; f.crit = std::mem::take(&mut f.crit).into_iter().filter_map(|(c, k)| if e.axis == Axis::Col { e.map(c).map(|c2| (c2, k)) } else { Some((c, k)) }).collect(); f.hidden.clear(); self.filter = Some(f); self.reapply_filter(); } }
         for k in &mut self.charts { let (a, b) = if e.axis == Axis::Row { (k.range.0, k.range.2) } else { (k.range.1, k.range.3) }; if let Some((a2, b2)) = e.range(a, b) { if e.axis == Axis::Row { k.range.0 = a2; k.range.2 = b2; } else { k.range.1 = a2; k.range.3 = b2; } }
             if let Some(v) = e.map(if e.axis == Axis::Row { k.at.0 } else { k.at.1 }) { if e.axis == Axis::Row { k.at.0 = v; } else { k.at.1 = v; } } }
     }

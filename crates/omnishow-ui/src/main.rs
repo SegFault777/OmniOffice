@@ -32,7 +32,9 @@ const CMDS: &[Cmd] = &[
     c("theme.office", "Office", "palette", "Design", "Themes"), c("theme.ocean", "Ocean", "palette", "Design", "Themes"), c("theme.forest", "Forest", "palette", "Design", "Themes"),
     c("theme.sunset", "Sunset", "palette", "Design", "Themes"), c("theme.mono", "Mono Dark", "palette", "Design", "Themes"),
     c("tr.none", "None", "none", "Transitions", "Transition to This Slide"), c("tr.fade", "Fade", "fade", "Transitions", "Transition to This Slide"),
-    c("tr.push", "Push", "push", "Transitions", "Transition to This Slide"), c("tr.wipe", "Wipe", "wipe", "Transitions", "Transition to This Slide"), c("tr.all", "Apply To All", "copy_all", "Transitions", "Timing"),
+    c("tr.push", "Push", "push", "Transitions", "Transition to This Slide"), c("tr.wipe", "Wipe", "wipe", "Transitions", "Transition to This Slide"), c("tr.all", "Apply To All", "copy_all", "Transitions", "Timing"), c("slide.timing", "After (seconds)", "timer", "Transitions", "Timing"), c("slide.timingall", "Timing To All", "copy_all", "Transitions", "Timing"),
+    c("design.size169", "Widescreen 16:9", "aspect", "Design", "Slide Size"), c("design.size43", "Standard 4:3", "aspect", "Design", "Slide Size"),
+    c("sfa.left", "All Left", "al_left", SHAPE_TAB, "Align All"), c("sfa.center", "All Center", "al_center", SHAPE_TAB, "Align All"), c("sfa.right", "All Right", "al_right", SHAPE_TAB, "Align All"), c("sfa.top", "All Top", "al_top", SHAPE_TAB, "Align All"), c("sfa.middle", "All Middle", "al_middle", SHAPE_TAB, "Align All"), c("sfa.bottom", "All Bottom", "al_bottom", SHAPE_TAB, "Align All"),
     c("show.begin", "From Beginning", "present_all", "Slide Show", "Start Slide Show"), c("show.current", "From Current Slide", "from_current", "Slide Show", "Start Slide Show"), c("show.presenter", "Presenter View", "presenter", "Slide Show", "Start Slide Show"),
     c("view.normal", "Normal", "slides", "View", "Presentation Views"), c("view.sorter", "Slide Sorter", "grid", "View", "Presentation Views"),
     c("view.notes", "Notes", "notes", "View", "Show"), c("view.ribbon", "Collapse Ribbon", "collapse", "View", "Show"),
@@ -58,8 +60,11 @@ fn erase_at(strokes: &mut Vec<Stroke>, p: (f32, f32), radius: f32) -> bool {
 enum Field { Title, Bullet(usize), Notes, Shape(usize) }
 #[derive(Clone, Copy, PartialEq)]
 enum Mode { Normal, Sorter, Present }
+/// Height divided by width of the slides of `d`.
+fn ratio(d: &Deck) -> f32 { if d.four_three { 0.75 } else { 9. / 16. } }
 struct Show {
-    prompt: Option<String>, deck: Deck, path: Option<PathBuf>, cur: usize, focus: Field, mode: Mode, dirty: bool, toast: String, quit: bool, hover: (f32, f32), size: (f32, f32),
+    /// What the text box at the top asks for: "footer", "advance" (this slide) or "advanceall".
+    prompt_kind: &'static str, last_autosave: Instant, slide_since: Instant, prompt: Option<String>, deck: Deck, path: Option<PathBuf>, cur: usize, focus: Field, mode: Mode, dirty: bool, toast: String, quit: bool, hover: (f32, f32), size: (f32, f32),
     hot: Vec<(Rect, String)>, fields: Vec<(Rect, Field)>, thumbs: Vec<Rect>, canvas: Rect, tab: &'static str, collapsed: bool, rscroll: f32, rwidth: f32, notes: bool, zoom: f32, tscroll: f32,
     undo: Vec<Deck>, redo: Vec<Deck>, typing: Option<(usize, Field)>, chrome: Chrome, tool: Tool, ink_color: u32, ink: std::collections::HashMap<usize, Vec<Stroke>>, inking: bool, ptr: (f32, f32),
     sel: Option<usize>, drag: Option<(usize, f32, f32)>, anim: Option<(Instant, usize)>, last_click: (Instant, usize), presenter: bool, started: Instant, prev_sel: Option<usize>, drag_pending: bool,
@@ -67,7 +72,7 @@ struct Show {
 impl Show {
     fn new() -> Self {
         let chrome = Chrome::new(ORANGE, config::config_dir().join("omnishow-qat.txt"), &["file.save", "edit.undo", "edit.redo", "show.begin"], &QAT_OPTIONS, "view.ribbon", &|l| cmd(l).is_some());
-        Show { prompt: None, deck: Deck::default(), path: None, cur: 0, focus: Field::Title, mode: Mode::Normal, dirty: false, toast: String::new(), quit: false, hover: (0., 0.), size: (1180., 760.), hot: vec![], fields: vec![], thumbs: vec![],
+        Show { prompt_kind: "footer", last_autosave: Instant::now(), slide_since: Instant::now(), prompt: None, deck: Deck::default(), path: None, cur: 0, focus: Field::Title, mode: Mode::Normal, dirty: false, toast: String::new(), quit: false, hover: (0., 0.), size: (1180., 760.), hot: vec![], fields: vec![], thumbs: vec![],
             canvas: Rect::new(0., 0., 1., 1.), tab: "Home", collapsed: false, rscroll: 0., rwidth: 0., notes: true, zoom: 1.0, tscroll: 0., undo: vec![], redo: vec![], typing: None, chrome, tool: Tool::Arrow, ink_color: 0xE53935, ink: Default::default(), inking: false, ptr: (-1., -1.),
             sel: None, drag: None, anim: None, last_click: (Instant::now(), usize::MAX), presenter: false, started: Instant::now(), prev_sel: None, drag_pending: false }
     }
@@ -100,7 +105,7 @@ impl Show {
             p.set_extension("pptx"); ext = "pptx".into(); prefix = format!("{e}. "); match omnishow_core::open::save(&ext, &self.deck) { Ok(x) => x, Err(e) => { self.toast = e; return; } } } };
         self.path = Some(p.clone());
         config::recent_add("omnishow", &p.to_string_lossy());
-        match std::fs::write(&p, bytes) { Ok(()) => { self.dirty = false; self.toast = format!("{prefix}Saved{}", if notes.is_empty() { String::new() } else { format!(" ({})", notes.join("; ")) }); let mut r = config::recent_load("omnishow"); config::recent_push(&mut r, &p.to_string_lossy(), 8); config::recent_save("omnishow", &r); } Err(e) => self.toast = e.to_string() }
+        match std::fs::write(&p, bytes) { Ok(()) => { self.dirty = false; let _ = std::fs::remove_file(config::autosave_path("omnishow", "oms")); self.toast = format!("{prefix}Saved{}", if notes.is_empty() { String::new() } else { format!(" ({})", notes.join("; ")) }); let mut r = config::recent_load("omnishow"); config::recent_push(&mut r, &p.to_string_lossy(), 8); config::recent_save("omnishow", &r); } Err(e) => self.toast = e.to_string() }
     }
     fn import_outline(&mut self) {
         let Some(p) = rfd::FileDialog::new().pick_file() else { return };
@@ -109,12 +114,15 @@ impl Show {
             Ok(doc) => { let o: Vec<(u8, String)> = omnidoc_core::edit::Editor::new(doc).outline().into_iter().map(|x| (x.0, x.2)).collect(); self.snap(); self.deck = Deck::from_outline(&o); self.cur = 0; self.toast = format!("{} slides from outline", self.deck.slides.len()); }
             Err(e) => self.toast = e }
     }
+    fn apply_advance(&mut self, v: Option<u32>, all: bool) { if all { for s in &mut self.deck.slides { s.advance = v; } self.toast = match v { Some(n) => format!("Every slide advances after {n} s"), None => "Automatic timing removed from all slides".into() }; } else { self.deck.slides[self.cur].advance = v; self.toast = match v { Some(n) => format!("This slide advances after {n} s"), None => "This slide advances on click".into() }; } }
+    /// Write an autosave copy every 30 s while there are unsaved changes; recovered at the next start without a file argument.
+    fn autosave(&mut self) { if self.dirty && self.last_autosave.elapsed() > Duration::from_secs(25) { let p = config::autosave_path("omnishow", "oms"); if let Some(d) = p.parent() { let _ = std::fs::create_dir_all(d); } let _ = std::fs::write(p, self.deck.to_oms()); self.last_autosave = Instant::now(); } }
     fn go(&mut self, d: i32) {
         let last = self.deck.slides.len() as i32 - 1; let mut n = (self.cur as i32 + d).clamp(0, last);
         if self.mode == Mode::Present && d != 0 { let st = d.signum(); while (0..=last).contains(&n) && self.deck.slides[n as usize].hidden { n += st; }
             if !(0..=last).contains(&n) { return; } } // nothing visible further on: stay on this slide
         let n = n as usize;
-        if n != self.cur { self.anim = (self.deck.slides[n].transition != Transition::None).then(|| (Instant::now(), self.cur)); self.cur = n; }
+        if n != self.cur { self.slide_since = Instant::now(); self.anim = (self.deck.slides[n].transition != Transition::None).then(|| (Instant::now(), self.cur)); self.cur = n; }
     }
     fn add_shape(&mut self, k: ShapeKind) { self.snap(); let mut s = Shape::new(k); if k == ShapeKind::Line { s.h = 0.; s.w = 0.3; } let sl = self.slide(); sl.shapes.push(s); let i = sl.shapes.len() - 1; self.sel = Some(i); self.focus = Field::Shape(i); }
     fn run(&mut self, id: &str) {
@@ -132,16 +140,19 @@ impl Show {
             "slide.up" => if self.cur > 0 { self.snap(); self.cur = self.deck.move_slide(self.cur, true); }, "slide.down" => if self.cur + 1 < n { self.snap(); self.cur = self.deck.move_slide(self.cur, false); },
             "shape.textbox" => self.add_shape(ShapeKind::TextBox), "shape.rect" => self.add_shape(ShapeKind::Rect), "shape.ellipse" => self.add_shape(ShapeKind::Ellipse), "shape.line" => self.add_shape(ShapeKind::Line),
             "shape.roundrect" => self.add_shape(ShapeKind::RoundRect), "shape.triangle" => self.add_shape(ShapeKind::Triangle), "shape.arrow" => self.add_shape(ShapeKind::Arrow), "shape.star" => self.add_shape(ShapeKind::Star),
+            "slide.timing" | "slide.timingall" => { self.prompt_kind = if id == "slide.timing" { "advance" } else { "advanceall" }; self.prompt = Some(self.deck.slides[self.cur].advance.map_or(String::new(), |a| a.to_string())); }
+            "design.size169" | "design.size43" => { self.snap(); self.deck.four_three = id == "design.size43"; }
             "tr.all" => { self.snap(); let t = self.deck.slides[self.cur].transition; for s in &mut self.deck.slides { s.transition = t; } }
-            "show.begin" => { self.reset_ink(); self.cur = self.deck.slides.iter().position(|x| !x.hidden).unwrap_or(0); self.anim = None; self.presenter = false; self.mode = Mode::Present; } "show.current" => { self.reset_ink(); self.anim = None; self.presenter = false; self.mode = Mode::Present; }
+            "show.begin" => { self.slide_since = Instant::now(); self.reset_ink(); self.cur = self.deck.slides.iter().position(|x| !x.hidden).unwrap_or(0); self.anim = None; self.presenter = false; self.mode = Mode::Present; } "show.current" => { self.reset_ink(); self.anim = None; self.presenter = false; self.mode = Mode::Present; }
             "show.presenter" => { self.reset_ink(); self.anim = None; self.presenter = true; self.started = Instant::now(); self.mode = Mode::Present; }
             "file.exportpng" => self.export_png(), "file.pdf" => self.export_pdf(), "shape.image" => self.add_picture(), "insert.numbers" => { self.snap(); self.deck.numbers = !self.deck.numbers; }
-            "insert.footer" => self.prompt = Some(self.deck.footer.clone()), "insert.date" => { self.snap(); self.deck.date = !self.deck.date; }
+            "insert.footer" => { self.prompt_kind = "footer"; self.prompt = Some(self.deck.footer.clone()); } "insert.date" => { self.snap(); self.deck.date = !self.deck.date; }
             "view.normal" => self.mode = Mode::Normal, "view.sorter" => self.mode = Mode::Sorter, "view.notes" => self.notes = !self.notes, "view.ribbon" => self.collapsed = !self.collapsed,
             "zoom.in" => self.zoom = (self.zoom + 0.1).min(1.0), "zoom.out" => self.zoom = (self.zoom - 0.1).max(0.4), "zoom.fit" => self.zoom = 1.0,
             "palette.open" => self.chrome.open_palette(),
             _ => {
-                if let Some(x) = id.strip_prefix("sf.") { self.shape_cmd(x); }
+                if let Some(x) = id.strip_prefix("sfa.") { self.snap(); if !self.slide().align_all(x) { self.undo.pop(); self.toast = "Needs two or more shapes on the slide".into(); } }
+                else if let Some(x) = id.strip_prefix("sf.") { self.shape_cmd(x); }
                 else if let Some(l) = id.strip_prefix("layout.").and_then(Layout::parse) { self.snap(); self.slide().layout = l; }
                 else if let Some(t) = id.strip_prefix("theme.").and_then(Theme::parse) { self.snap(); self.deck.theme = t; }
                 else if let Some(t) = id.strip_prefix("tr.").and_then(Transition::parse) { self.snap(); self.slide().transition = t; }
@@ -188,7 +199,7 @@ impl Show {
         if let Some(t) = id.strip_prefix("theme.") { return Theme::parse(t) == Some(self.deck.theme); }
         if let Some(t) = id.strip_prefix("tr.") { return Transition::parse(t) == Some(s.transition) && id != "tr.all"; }
         if let Some(t) = id.strip_prefix("layout.") { return Layout::parse(t) == Some(s.layout); }
-        match id { "view.normal" => self.mode == Mode::Normal, "view.sorter" => self.mode == Mode::Sorter, "view.notes" => self.notes, "view.ribbon" => self.collapsed, "insert.numbers" => self.deck.numbers, "insert.date" => self.deck.date, "slide.hide" => self.deck.slides.get(self.cur).map_or(false, |s| s.hidden), _ => false }
+        match id { "view.normal" => self.mode == Mode::Normal, "view.sorter" => self.mode == Mode::Sorter, "view.notes" => self.notes, "view.ribbon" => self.collapsed, "insert.numbers" => self.deck.numbers, "insert.date" => self.deck.date, "design.size43" => self.deck.four_three, "design.size169" => !self.deck.four_three, "slide.hide" => self.deck.slides.get(self.cur).map_or(false, |s| s.hidden), _ => false }
     }
     fn tabs(&self) -> Vec<Tab> {
         let mut names: Vec<&'static str> = TABS.to_vec(); if self.sel.is_some() { names.push(SHAPE_TAB); }
@@ -205,7 +216,7 @@ impl Show {
     }
     fn draw_present(&self, c: &Canvas, w: f32, h: f32) -> bool {
         fill(c, Rect::new(0., 0., w, h), 0x000000);
-        let (sw, sh) = if w / h > 16. / 9. { (h * 16. / 9., h) } else { (w, w * 9. / 16.) };
+        let a = ratio(&self.deck); let (sw, sh) = if w / h > 1. / a { (h / a, h) } else { (w, w * a) };
         let r = Rect::new((w - sw) / 2., (h - sh) / 2., (w + sw) / 2., (h + sh) / 2.); let cur = &self.deck.slides[self.cur];
         let Some((t0, pi)) = self.anim else { self.draw_slide(c, cur, r, self.cur, false); return false };
         let t = (t0.elapsed().as_secs_f32() / 0.45).min(1.0); let pi = pi.min(self.deck.slides.len() - 1); let prev = &self.deck.slides[pi];
@@ -220,8 +231,8 @@ impl Show {
     /// Where the slide is drawn during the show (full window letterboxed, or the big slide of the presenter view).
     fn show_rect(&self) -> Rect {
         let (w, h) = self.size;
-        if self.presenter { let lw = w * 0.62 - 30.; return Rect::new(20., 40., 20. + lw, 40. + lw * 9. / 16.); }
-        let (sw, sh) = if w / h > 16. / 9. { (h * 16. / 9., h) } else { (w, w * 9. / 16.) }; Rect::new((w - sw) / 2., (h - sh) / 2., (w + sw) / 2., (h + sh) / 2.)
+        if self.presenter { let lw = w * 0.62 - 30.; return Rect::new(20., 40., 20. + lw, 40. + lw * ratio(&self.deck)); }
+        let a = ratio(&self.deck); let (sw, sh) = if w / h > 1. / a { (h / a, h) } else { (w, w * a) }; Rect::new((w - sw) / 2., (h - sh) / 2., (w + sw) / 2., (h + sh) / 2.)
     }
     fn reset_ink(&mut self) { self.ink.clear(); self.tool = Tool::Arrow; self.inking = false; }
     fn draw_ink(&self, c: &Canvas) {
@@ -238,12 +249,12 @@ impl Show {
     /// Presenter view: current slide, next slide, notes and a timer.
     fn draw_presenter(&self, c: &Canvas, w: f32, h: f32) {
         fill(c, Rect::new(0., 0., w, h), 0x1B1C1F); let n = self.deck.slides.len(); let lw = w * 0.62 - 30.;
-        let cr = Rect::new(20., 40., 20. + lw, 40. + lw * 9. / 16.); self.draw_slide(c, &self.deck.slides[self.cur], cr, self.cur, false);
+        let cr = Rect::new(20., 40., 20. + lw, 40. + lw * ratio(&self.deck)); self.draw_slide(c, &self.deck.slides[self.cur], cr, self.cur, false);
         text(c, &format!("Slide {} of {}", self.cur + 1, n), 20., 28., 14., true, 0xFFFFFF);
         let el = self.started.elapsed().as_secs(); text(c, &format!("{:02}:{:02}:{:02}", el / 3600, el / 60 % 60, el % 60), w - 150., 36., 24., true, 0xFFB400);
         let rx = w * 0.62 + 10.; let rw = w - rx - 20.; text(c, "Next", rx, 28., 14., true, 0xAAAAAA);
-        if self.cur + 1 < n { let nr = Rect::new(rx, 40., rx + rw, 40. + rw * 9. / 16.); self.draw_slide(c, &self.deck.slides[self.cur + 1], nr, self.cur + 1, false); } else { text(c, "End of presentation", rx, 70., 16., false, 0xCCCCCC); }
-        let ny = 60. + rw * 9. / 16.; text(c, "Notes", rx, ny + 10., 14., true, 0xAAAAAA);
+        if self.cur + 1 < n { let nr = Rect::new(rx, 40., rx + rw, 40. + rw * ratio(&self.deck)); self.draw_slide(c, &self.deck.slides[self.cur + 1], nr, self.cur + 1, false); } else { text(c, "End of presentation", rx, 70., 16., false, 0xCCCCCC); }
+        let ny = 60. + rw * ratio(&self.deck); text(c, "Notes", rx, ny + 10., 14., true, 0xAAAAAA);
         for (i, l) in self.deck.slides[self.cur].notes.lines().take(12).enumerate() { text(c, l, rx, ny + 36. + i as f32 * 24., 16., false, 0xEEEEEE); }
         text(c, "Right/Space: next   Left: previous   Esc: exit", 20., h - 16., 12., false, 0x888888);
     }
@@ -300,23 +311,28 @@ fn render_pdf(deck: &Deck) -> Option<Vec<u8>> {
     let mut buf: Vec<u8> = vec![];
     let mut doc = skia_safe::pdf::new_document(&mut buf, None);
     for (idx, s) in deck.slides.iter().enumerate().filter(|(_, s)| !s.hidden) {
-        let mut page = doc.begin_page((960., 540.), None);
-        paint_slide(page.canvas(), &View { deck, idx, edit: false, focus: Field::Title, sel: None, border: false }, s, Rect::new(0., 0., 960., 540.));
+        let h = 960. * ratio(deck); let mut page = doc.begin_page((960., h), None);
+        paint_slide(page.canvas(), &View { deck, idx, edit: false, focus: Field::Title, sel: None, border: false }, s, Rect::new(0., 0., 960., h));
         doc = page.end_page();
     }
     doc.close(); Some(buf)
 }
 /// Render slide `idx` of the deck as a PNG of the given width (16:9).
 fn render_png(deck: &Deck, idx: usize, width: i32) -> Option<Vec<u8>> {
-    let (w, h) = (width, width * 9 / 16); let mut surf = skia_safe::surfaces::raster_n32_premul((w, h))?;
+    let (w, h) = (width, (width as f32 * ratio(deck)) as i32); let mut surf = skia_safe::surfaces::raster_n32_premul((w, h))?;
     paint_slide(surf.canvas(), &View { deck, idx, edit: false, focus: Field::Title, sel: None, border: false }, deck.slides.get(idx)?, Rect::new(0., 0., w as f32, h as f32));
     surf.image_snapshot().encode(None, skia_safe::EncodedImageFormat::PNG, None).map(|d| d.as_bytes().to_vec())
 }
 impl App for Show {
     fn title(&self) -> String { format!("{}{} - OmniShow {}", self.name(), if self.dirty { " *" } else { "" }, omni_common::BUILD_ID) }
     fn wants_quit(&self) -> bool { self.quit }
-    fn tick(&mut self) -> bool { self.mode == Mode::Present && self.presenter }
-    fn tick_interval(&self) -> Duration { if self.mode == Mode::Present && self.presenter { Duration::from_secs(1) } else { Duration::from_secs(30) } }
+    fn tick(&mut self) -> bool {
+        if self.mode == Mode::Present { // automatic advance
+            if let Some(n) = self.deck.slides.get(self.cur).and_then(|s| s.advance) { if self.slide_since.elapsed() >= Duration::from_secs(n as u64) { let before = self.cur; self.go(1); if self.cur == before { self.slide_since = Instant::now(); } return true; } }
+            return self.presenter; }
+        self.autosave(); false
+    }
+    fn tick_interval(&self) -> Duration { if self.mode == Mode::Present && (self.presenter || self.deck.slides.iter().any(|s| s.advance.is_some())) { Duration::from_secs(1) } else { Duration::from_secs(30) } }
     fn animating(&self) -> bool { self.mode == Mode::Present && self.anim.map_or(false, |a| a.0.elapsed() < Duration::from_millis(450)) }
     fn draw(&mut self, c: &Canvas, w: f32, h: f32) {
         self.size = (w, h); self.hot.clear(); self.fields.clear(); self.thumbs.clear();
@@ -337,14 +353,14 @@ impl App for Show {
                 fill(c, Rect::new(0., top, 210., h - status_h), 0xF6F7F9);
                 c.save(); c.clip_rect(Rect::new(0., top, 210., h - status_h), None, false);
                 for (i, s) in self.deck.slides.clone().iter().enumerate() {
-                    let y = top + 12. - self.tscroll + i as f32 * 118.; let r = Rect::new(26., y, 196., y + 95.6);
-                    if y > h || y + 100. < top { self.thumbs.push(Rect::new(0., 0., 0., 0.)); continue; }
+                    let th = 170. * ratio(&self.deck); let y = top + 12. - self.tscroll + i as f32 * (th + 22.); let r = Rect::new(26., y, 196., y + th);
+                    if y > h || y + th + 4. < top { self.thumbs.push(Rect::new(0., 0., 0., 0.)); continue; }
                     self.draw_slide(c, s, r, i, false); if s.hidden { dim_hidden(c, r); } text(c, &(i + 1).to_string(), 6., y + 14., 12., true, 0x555555);
                     if i == self.cur { stroke(c, r.with_outset((3., 3.)), ORANGE, 3.); } self.thumbs.push(r);
                 }
                 c.restore();
                 let area = Rect::new(230., top + 14., w - 20., h - status_h - notes_h - 14.);
-                let sw = (area.width().min(area.height() * 16. / 9.) * self.zoom).max(80.); let sh = sw * 9. / 16.;
+                let a = ratio(&self.deck); let sw = (area.width().min(area.height() / a) * self.zoom).max(80.); let sh = sw * a;
                 self.canvas = Rect::new(area.left + (area.width() - sw) / 2., area.top + (area.height() - sh) / 2., area.left + (area.width() + sw) / 2., area.top + (area.height() + sh) / 2.);
                 let s = self.deck.slides[self.cur].clone(); self.draw_slide(c, &s, self.canvas, self.cur, true);
                 let (r, k) = (self.canvas, self.canvas.width() / 960.);
@@ -375,7 +391,7 @@ impl App for Show {
         }
         let _ = x; { let mut hot = std::mem::take(&mut self.hot); chrome::zoom_bar(c, w, h, self.zoom, (0.4, 1.0), ORANGE, 0x333333, &|c, s, x, y, sz, b, col| text(c, s, x, y, sz, b, col), &mut hot); self.hot = hot; }
         if let Some(t) = &self.prompt { let r = Rect::new(w / 2. - 260., 70., w / 2. + 260., 132.); rrect(c, r, 8., 0xFFFFFF); stroke(c, r, 0xC9CED6, 1.);
-            text(c, "Footer text for every slide (empty = none)   Enter: apply   Esc: cancel", r.left + 12., r.top + 22., 12.5, true, 0x222222);
+            text(c, if self.prompt_kind == "footer" { "Footer text for every slide (empty = none)   Enter: apply   Esc: cancel" } else { "Seconds until the slide show moves on by itself (empty = on click)   Enter: apply   Esc: cancel" }, r.left + 12., r.top + 22., 12.5, true, 0x222222);
             text(c, &format!("{t}|"), r.left + 12., r.top + 48., 14., false, 0x222222); }
         self.chrome.draw_popups(c, w, h, &items, self.collapsed, hv, &|c, s, x, y, sz, b, col| text(c, s, x, y, sz, b, col), &mut self.hot);
     }
@@ -384,7 +400,9 @@ impl App for Show {
         if let Some(t) = self.prompt.as_mut() { // footer text input
             match &e.logical_key {
                 Key::Named(NamedKey::Escape) => self.prompt = None,
-                Key::Named(NamedKey::Enter) => { let v = t.trim().to_string(); self.prompt = None; self.snap(); self.deck.footer = v; }
+                Key::Named(NamedKey::Enter) => { let v = t.trim().to_string(); self.prompt = None; self.snap();
+                    match self.prompt_kind { "footer" => self.deck.footer = v,
+                        k => match (v.is_empty(), v.parse::<u32>()) { (true, _) => { self.apply_advance(None, k == "advanceall"); } (_, Ok(n)) if (1..=86400).contains(&n) => { self.apply_advance(Some(n), k == "advanceall"); } _ => { self.undo.pop(); self.toast = "Type a number of seconds between 1 and 86400".into(); } } } }
                 Key::Named(NamedKey::Backspace) => { t.pop(); }
                 _ => if let Some(x) = &e.text { if !x.chars().any(char::is_control) { t.push_str(x); } } }
             return; }
@@ -487,6 +505,7 @@ fn load_deck(p: &std::path::Path, d: &[u8]) -> Result<Deck, String> { omnishow_c
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut s = Show::new();
     if let Some(p) = std::env::args().nth(1) { let p = PathBuf::from(p); let d = std::fs::read(&p).unwrap_or_default(); if let Ok(d) = load_deck(&p, &d) { s.deck = d; s.path = Some(p); } }
+    else if let Ok(b) = std::fs::read(config::autosave_path("omnishow", "oms")) { if let Ok(d) = Deck::from_oms(&b) { s.deck = d; s.dirty = true; s.toast = "Recovered unsaved work (autosave)".into(); } }
     run(s, "OmniShow")
 }
 #[cfg(test)]

@@ -36,7 +36,7 @@ pub fn save(ext: &str, deck: &Deck) -> Result<(Vec<u8>, Vec<String>), String> {
     match ext {
         "pptx" => Ok((pptx::write(deck), vec![])),
         "show" => Ok((pptx::write(deck), vec!["written with the OpenXML (.pptx) structure that Hancom Show 2010+ uses; not tested in Hancom Show".into()])),
-        "odp" => odp::write(deck).map(|(b, mut w)| { if deck.footer.len() + deck.date as usize > 0 { w.push("footer and date are not saved in .odp".into()); } if deck.slides.iter().any(|s| s.hidden) { w.push("hidden slides are not saved in .odp".into()); } (b, w) }), "oms" => Ok((deck.to_oms(), vec![])), "md" => Ok((deck.to_markdown().into_bytes(), vec!["Markdown keeps only titles, bullets and notes".into()])),
+        "odp" => odp::write(deck).map(|(b, mut w)| { if deck.footer.len() + deck.date as usize > 0 { w.push("footer and date are not saved in .odp".into()); } if deck.slides.iter().any(|s| s.hidden) { w.push("hidden slides are not saved in .odp".into()); } if deck.slides.iter().any(|s| s.advance.is_some()) { w.push("automatic slide timings are not saved in .odp".into()); } if deck.four_three { w.push("4:3 size: LibreOffice 24.2 shows our .odp with 16:9 pages, use .pptx for 4:3".into()); } (b, w) }), "oms" => Ok((deck.to_oms(), vec![])), "md" => Ok((deck.to_markdown().into_bytes(), vec!["Markdown keeps only titles, bullets and notes".into()])),
         "ppt" | "pps" | "pot" => Err("PowerPoint 97-2003 files can be opened but not written; save as .pptx instead".into()),
         "dps" => Err("WPS .dps cannot be written (proprietary format); save as .pptx instead".into()),
         _ => Err(format!("cannot save .{ext}")),

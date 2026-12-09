@@ -8,4 +8,4 @@ pub mod image;
 pub mod xml;
 pub mod zipio;
 /// Build identifier: <year><ISO week><letter>, e.g. 202646b.
-pub const BUILD_ID: &str = "202649a";
+pub const BUILD_ID: &str = "202650a";

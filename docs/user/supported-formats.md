@@ -1,6 +1,6 @@
 <p align="right"><img src="../../assets/logo/OmniOfficeWord.png" alt="OmniOffice" width="120"></p>
 
-# Supported formats (202649a)
+# Supported formats (202650a)
 
 R = can be opened, W = can be saved. "Text" means only the text is read. Files are recognised by their content, so a workbook or
 deck with a wrong extension (for example an .xlsx renamed to .cell) still opens. Save dialogs start with the entry "Documents"
@@ -49,3 +49,18 @@ vendors' specifications, and could not be checked against real Hancom or WPS fil
 ## Checked with LibreOffice (202649a)
 `python3 tools/interop_lo.py` writes files with OmniDoc (DOC, DOCX, ODT, RTF, HTML, MD), OmniCel (XLSX, XLS, ODS: formulas are calculated by LibreOffice) and OmniShow (PPTX, ODP)
 and lets LibreOffice 24.2 (headless) read them. This is a check against one other program, not a guarantee for Microsoft Office, Hancom Office or WPS Office.
+
+## OpenDocument Text (202650a)
+`.odt`, `.ott` (template) and `.fodt` (flat XML) are read and written with: bold, italic, underline, strike-through, size, colour, highlight, super/subscript, font family,
+character spacing, hyperlinks, alignment, spacing before/after, line spacing, left and first-line indent, page break before, Title, Heading 1-3, Quotation, Preformatted,
+lists (read as "1. " / bullet prefixes), tables (as tab separated rows), pictures, header and footer (page number and page count fields), page size and margins and the document
+properties. Not kept: nested tables, footnotes, text frames, tracked changes, list styles (lists are saved as plain text). Checked in both directions with LibreOffice 24.2
+(`tools/interop_lo.py`); not opened with Apache OpenOffice or other programs.
+
+## Names, data validation and AutoFilter (202650a)
+Kept in `.omc` and `.xlsx` (defined names, `dataValidations`, `autoFilter` with the criteria); read back by openpyxl and LibreOffice. `.xls`, `.ods` and `.csv` do not keep them (a warning is shown).
+Newer functions are written with Excel's `_xlfn.` prefix (CONCAT, IFS, TEXTJOIN, DAYS, IFNA, SWITCH, MAXIFS, MINIFS, XLOOKUP) so that Excel does not show #NAME?; not tried in Excel.
+
+## Slide size and timing (202650a)
+4:3 and 16:9 slide sizes and automatic slide timing are kept in `.oms` and `.pptx` (`sldSz`, `advTm`; python-pptx and LibreOffice read them). `.odp` writes the 4:3 page size but
+LibreOffice 24.2 shows our `.odp` files with 16:9 pages (cause not found), and timings are not saved in `.odp`: use `.pptx` for 4:3.

@@ -36,26 +36,31 @@ pub fn read(d: &[u8]) -> Result<Deck, String> {
             _ => {} },
         _ => {} } }
     if slides.is_empty() { return Err("ODP: no slides found".into()); }
-    Ok(Deck { slides, ..Deck::default() })
+    // 4:3 or 16:9: the page size of the first page layout in styles.xml
+    let mut four_three = false;
+    if let Some(st) = zipio::read(d, "styles.xml").ok().flatten() { for ev in xml::parse(&String::from_utf8_lossy(&st)) { if let Ev::Start(n, a) = ev { if n == "page-layout-properties" {
+        let cmv = |k: &str| attr(&a, k).and_then(|v| v.trim_end_matches("cm").parse::<f32>().ok()); if let (Some(w), Some(h)) = (cmv("page-width"), cmv("page-height")) { four_three = h > 0. && w / h < 1.5; break; } } } } }
+    Ok(Deck { slides, four_three, ..Deck::default() })
 }
 const W: f32 = 28.0; const H: f32 = 15.75;
 fn cm(v: f32) -> String { format!("{v:.3}cm") }
 fn frame(class: Option<&str>, x: f32, y: f32, w: f32, h: f32, body: &str) -> String { format!("<draw:frame{} svg:x=\"{}\" svg:y=\"{}\" svg:width=\"{}\" svg:height=\"{}\"><draw:text-box>{body}</draw:text-box></draw:frame>", class.map_or(String::new(), |c| format!(" presentation:class=\"{c}\"")), cm(x), cm(y), cm(w), cm(h)) }
 /// Writes an .odp file; the second value lists what could not be kept.
 pub fn write(deck: &Deck) -> Result<(Vec<u8>, Vec<String>), String> {
+    let (pw, ph) = if deck.four_three { (W, 21.0) } else { (W, H) };
     let mut warn = vec![]; let mut pages = String::new(); let (mut lost_shapes, mut lost_pics) = (0, 0);
     for (i, s) in deck.slides.iter().enumerate() {
         pages.push_str(&format!("<draw:page draw:name=\"page{}\" draw:style-name=\"dp1\" draw:master-page-name=\"Default\">", i + 1));
-        pages.push_str(&frame(Some("title"), 1.4, 0.8, W - 2.8, 2.6, &format!("<text:p>{}</text:p>", esc(&s.title))));
-        if !s.bullets.is_empty() { pages.push_str(&frame(Some("outline"), 1.4, 3.8, W - 2.8, H - 5.2, &format!("<text:list>{}</text:list>", s.bullets.iter().map(|b| format!("<text:list-item><text:p>{}</text:p></text:list-item>", esc(b))).collect::<String>()))); }
-        for sh in &s.shapes { if sh.text.trim().is_empty() { if sh.kind == ShapeKind::Image { lost_pics += 1; } else { lost_shapes += 1; } continue; } let Shape { x, y, w, h, .. } = sh; pages.push_str(&frame(None, x * W, y * H, (w * W).max(1.), (h * H).max(0.8), &sh.text.lines().map(|l| format!("<text:p>{}</text:p>", esc(l))).collect::<String>())); }
-        if !s.notes.trim().is_empty() { pages.push_str(&format!("<presentation:notes><draw:page-thumbnail presentation:class=\"page\"/>{}</presentation:notes>", frame(Some("notes"), 2., 9., W - 4., 5., &s.notes.lines().map(|l| format!("<text:p>{}</text:p>", esc(l))).collect::<String>()))); }
+        pages.push_str(&frame(Some("title"), 1.4, 0.8, pw - 2.8, 2.6, &format!("<text:p>{}</text:p>", esc(&s.title))));
+        if !s.bullets.is_empty() { pages.push_str(&frame(Some("outline"), 1.4, 3.8, pw - 2.8, ph - 5.2, &format!("<text:list>{}</text:list>", s.bullets.iter().map(|b| format!("<text:list-item><text:p>{}</text:p></text:list-item>", esc(b))).collect::<String>()))); }
+        for sh in &s.shapes { if sh.text.trim().is_empty() { if sh.kind == ShapeKind::Image { lost_pics += 1; } else { lost_shapes += 1; } continue; } let Shape { x, y, w, h, .. } = sh; pages.push_str(&frame(None, x * pw, y * ph, (w * pw).max(1.), (h * ph).max(0.8), &sh.text.lines().map(|l| format!("<text:p>{}</text:p>", esc(l))).collect::<String>())); }
+        if !s.notes.trim().is_empty() { pages.push_str(&format!("<presentation:notes><draw:page-thumbnail presentation:class=\"page\"/>{}</presentation:notes>", frame(Some("notes"), 2., 9., pw - 4., 5., &s.notes.lines().map(|l| format!("<text:p>{}</text:p>", esc(l))).collect::<String>()))); }
         pages.push_str("</draw:page>");
     }
     if lost_pics > 0 { warn.push(format!("{lost_pics} pictures were not saved in .odp")); } if lost_shapes > 0 { warn.push(format!("{lost_shapes} shapes without text were not saved in .odp")); }
     let ns = "xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" xmlns:draw=\"urn:oasis:names:tc:opendocument:xmlns:drawing:1.0\" xmlns:presentation=\"urn:oasis:names:tc:opendocument:xmlns:presentation:1.0\" xmlns:svg=\"urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0\" xmlns:fo=\"urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0\"";
     let content = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><office:document-content {ns} office:version=\"1.2\"><office:automatic-styles><style:style style:name=\"dp1\" style:family=\"drawing-page\"/></office:automatic-styles><office:body><office:presentation>{pages}</office:presentation></office:body></office:document-content>");
-    let styles = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><office:document-styles {ns} office:version=\"1.2\"><office:automatic-styles><style:page-layout style:name=\"PM1\"><style:page-layout-properties fo:margin-top=\"0cm\" fo:margin-bottom=\"0cm\" fo:margin-left=\"0cm\" fo:margin-right=\"0cm\" fo:page-width=\"{W}cm\" fo:page-height=\"{H}cm\" style:print-orientation=\"landscape\"/></style:page-layout></office:automatic-styles><office:master-styles><style:master-page style:name=\"Default\" style:page-layout-name=\"PM1\" draw:style-name=\"dp1\"/></office:master-styles></office:document-styles>");
+    let styles = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><office:document-styles {ns} office:version=\"1.2\"><office:automatic-styles><style:page-layout style:name=\"PM1\"><style:page-layout-properties fo:margin-top=\"0cm\" fo:margin-bottom=\"0cm\" fo:margin-left=\"0cm\" fo:margin-right=\"0cm\" fo:page-width=\"{pw}cm\" fo:page-height=\"{ph}cm\" style:print-orientation=\"landscape\"/></style:page-layout></office:automatic-styles><office:master-styles><style:master-page style:name=\"Default\" style:page-layout-name=\"PM1\" draw:style-name=\"dp1\"/></office:master-styles></office:document-styles>");
     let manifest = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><manifest:manifest xmlns:manifest=\"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0\" manifest:version=\"1.2\"><manifest:file-entry manifest:full-path=\"/\" manifest:media-type=\"application/vnd.oasis.opendocument.presentation\"/><manifest:file-entry manifest:full-path=\"content.xml\" manifest:media-type=\"text/xml\"/><manifest:file-entry manifest:full-path=\"styles.xml\" manifest:media-type=\"text/xml\"/></manifest:manifest>";
     let mut z = zipio::Writer::new(); z.add("mimetype", b"application/vnd.oasis.opendocument.presentation"); z.add("content.xml", content.as_bytes()); z.add("styles.xml", styles.as_bytes()); z.add("META-INF/manifest.xml", manifest.as_bytes());
     Ok((z.finish(), warn))

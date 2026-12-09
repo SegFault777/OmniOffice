@@ -18,7 +18,7 @@ pub fn read_wri(d: &[u8]) -> Result<Doc, String> {
 }
 /// UOF: UOF 1.0 is one XML file (paragraphs 段落 with text strings 文本串), UOF 2.0 is an OpenDocument-like package.
 pub fn read_uof(d: &[u8]) -> Result<Doc, String> {
-    if d.starts_with(b"PK") { return if zipio::read(d, "content.xml")?.is_some() { formats::read_odf(d) } else { Err("UOF: unknown package layout".into()) }; }
+    if d.starts_with(b"PK") { return if zipio::read(d, "content.xml")?.is_some() { crate::odt::read(d) } else { Err("UOF: unknown package layout".into()) }; }
     let s = String::from_utf8_lossy(d); if !s.contains("UOF") && !s.contains("uof") { return Err("UOF: not a UOF document".into()); }
     let p = formats::xml_paras(&s, "段落", "文本串"); if p.iter().all(|x| x.text().is_empty()) && p.len() <= 1 { return Err("UOF: no text found".into()); }
     Ok(Doc { paras: p, ..Default::default() })

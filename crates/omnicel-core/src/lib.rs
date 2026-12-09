@@ -5,6 +5,8 @@
 use omni_common::zipio;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 pub mod ods;
+pub mod data;
+pub mod funcs;
 pub mod open;
 pub mod ops;
 pub mod xls;
@@ -69,7 +71,10 @@ pub struct Sheet { cells: BTreeMap<(u32, u32), String>, fmts: BTreeMap<(u32, u32
     /// Merged ranges (first row, first column, last row, last column); the content of a merged cell is the one in its top-left corner.
     merges: Vec<(u32, u32, u32, u32)>,
     /// Cell notes (comments).
-    notes: BTreeMap<(u32, u32), String> }
+    notes: BTreeMap<(u32, u32), String>,
+    /// Named ranges (upper case name -> first row, first column, last row, last column), usable in formulas.
+    pub names: BTreeMap<String, (u32, u32, u32, u32)>,
+    pub validations: Vec<data::Validation>, pub filter: Option<data::AutoFilter> }
 impl Sheet {
     pub fn set(&mut self, r: u32, c: u32, raw: &str) { if raw.is_empty() { self.cells.remove(&(r, c)); } else { self.cells.insert((r, c), raw.to_string()); } }
     pub fn raw(&self, r: u32, c: u32) -> &str { self.cells.get(&(r, c)).map_or("", |s| s.as_str()) }
@@ -126,20 +131,8 @@ impl Sheet {
     pub fn filter_by(&mut self, col: u32, first: u32, last: u32, keep: &str) -> usize {
         let before = self.hidden.len(); for r in first..=last { if self.display(r, col).to_lowercase() != keep.to_lowercase() { self.hidden.insert(r); } } self.hidden.len() - before
     }
-    /// Continue a series down each column of the range: numbers step by the difference of the first two (or 1), text with a trailing number counts up.
-    pub fn fill_series(&mut self, r1: u32, c1: u32, r2: u32, c2: u32) {
-        let (ra, rb) = (r1.min(r2), r1.max(r2));
-        for c in c1.min(c2)..=c1.max(c2) {
-            let first = self.raw(ra, c).to_string();
-            if let Ok(a) = first.trim().parse::<f64>() {
-                let step = self.raw(ra + 1, c).trim().parse::<f64>().map_or(1., |b| b - a); for r in ra + 1..=rb { self.set(r, c, &Value::Num(a + step * (r - ra) as f64).show()); }
-            } else {
-                let digits = first.chars().rev().take_while(|c| c.is_ascii_digit()).count();
-                if digits > 0 && digits < first.len() { let (head, n) = first.split_at(first.len() - digits); if let Ok(n) = n.parse::<u64>() { for r in ra + 1..=rb { self.set(r, c, &format!("{head}{:0w$}", n + (r - ra) as u64, w = digits)); } } }
-                else { for r in ra + 1..=rb { self.set(r, c, &first); } }
-            }
-        }
-    }
+    /// Continue a series down each column of the range (see `fill_series_dir`: numbers, "Item1", months, weekdays, formulas).
+    pub fn fill_series(&mut self, r1: u32, c1: u32, r2: u32, c2: u32) { self.fill_series_dir(r1, c1, r2, c2, true) }
     /// Replace text in the raw contents of all cells; returns the number of cells changed.
     pub fn find_replace(&mut self, find: &str, with: &str, case_sensitive: bool) -> usize {
         if find.is_empty() { return 0; } let mut n = 0;
@@ -231,6 +224,9 @@ impl Sheet {
         for (c, w) in &self.col_w { meta.push_str(&format!("colw,{c},{w}\n")); } for r in &self.hidden { meta.push_str(&format!("hidden,{r}\n")); }
         if self.freeze != (0, 0) { meta.push_str(&format!("freeze,{},{}\n", self.freeze.0, self.freeze.1)); }
         for m in &self.merges { meta.push_str(&format!("merge,{},{},{},{}\n", m.0, m.1, m.2, m.3)); }
+        for (n, r) in &self.names { meta.push_str(&format!("name,{n},{},{},{},{}\n", r.0, r.1, r.2, r.3)); }
+        for v in &self.validations { meta.push_str(&format!("valid,{},{},{},{},{},{}|{}\n", v.kind.code(), v.range.0, v.range.1, v.range.2, v.range.3, v.p1.replace(['|', '\n'], " "), v.p2.replace(['|', '\n'], " "))); }
+        if let Some(f) = &self.filter { meta.push_str(&format!("filter,{},{},{},{}\n", f.range.0, f.range.1, f.range.2, f.range.3)); for (c, k) in &f.crit { meta.push_str(&format!("fcrit,{c},{}\n", k.replace('\n', " "))); } for r in &f.hidden { meta.push_str(&format!("fhidden,{r}\n")); } }
         for k in &self.cond { meta.push_str(&format!("cond,{},{},{},{},{},{:06X},{}\n", k.op as u8, k.range.0, k.range.1, k.range.2, k.range.3, k.fill, k.value)); }
         let notes: String = self.notes.iter().map(|((r, c), t)| format!("{r},{c},{}\n", t.replace('\\', "\\\\").replace('\n', "\\n"))).collect();
         vec![(format!("{prefix}notes.txt"), notes.into_bytes()), (format!("{prefix}sheet.csv"), self.to_csv().into_bytes()), (format!("{prefix}formats.csv"), fm.into_bytes()), (format!("{prefix}charts.csv"), cs.into_bytes()), (format!("{prefix}meta.txt"), meta.into_bytes())]
@@ -242,7 +238,13 @@ impl Sheet {
         if let Some(f) = read(&format!("{prefix}charts.csv")) { for l in String::from_utf8_lossy(&f).lines() { let t: Vec<&str> = l.splitn(8, ',').collect(); let n = |i: usize| t.get(i).and_then(|x| x.parse::<u32>().ok());
             if let (Some(k), Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) = (n(0), n(1), n(2), n(3), n(4), n(5), n(6)) { s.charts.push(Chart { kind: [ChartKind::Bar, ChartKind::Line, ChartKind::Pie].get(k as usize).copied().unwrap_or_default(), range: (a, b, c, d), at: (e, f), title: t.get(7).unwrap_or(&"").to_string() }); } } }
         if let Some(f) = read(&format!("{prefix}meta.txt")) { for l in String::from_utf8_lossy(&f).lines() { let t: Vec<&str> = l.splitn(8, ',').collect(); let n = |i: usize| t.get(i).and_then(|x| x.parse::<u32>().ok());
-            match t[0] { "colw" => if let (Some(c), Some(w)) = (n(1), t.get(2).and_then(|x| x.parse::<f32>().ok())) { s.col_w.insert(c, w); }, "hidden" => if let Some(r) = n(1) { s.hidden.insert(r); },
+            match t[0] {
+                "name" => if let (Some(a), Some(b), Some(c), Some(d)) = (n(2), n(3), n(4), n(5)) { s.names.insert(t[1].to_string(), (a, b, c, d)); },
+                "valid" => { let nums: Vec<&str> = l.splitn(7, ',').collect(); if nums.len() == 7 { let n7 = |i: usize| nums[i].parse::<u32>().ok(); if let (Some(k), Some(a), Some(b), Some(c), Some(d)) = (n7(1), n7(2), n7(3), n7(4), n7(5)) { let (p1, p2) = nums[6].split_once('|').unwrap_or((nums[6], "")); s.validations.push(data::Validation { range: (a, b, c, d), kind: data::VKind::from_code(k as u8), p1: p1.into(), p2: p2.into() }); } } },
+                "filter" => if let (Some(a), Some(b), Some(c), Some(d)) = (n(1), n(2), n(3), n(4)) { s.filter = Some(data::AutoFilter { range: (a, b, c, d), ..Default::default() }); },
+                "fcrit" => { let mut it = l.splitn(3, ','); it.next(); if let (Some(Ok(c)), Some(k)) = (it.next().map(|x| x.parse::<u32>()), it.next()) { if let Some(f) = s.filter.as_mut() { f.crit.insert(c, k.to_string()); } } },
+                "fhidden" => if let (Some(r), Some(f)) = (n(1), s.filter.as_mut()) { f.hidden.insert(r); },
+                "colw" => if let (Some(c), Some(w)) = (n(1), t.get(2).and_then(|x| x.parse::<f32>().ok())) { s.col_w.insert(c, w); }, "hidden" => if let Some(r) = n(1) { s.hidden.insert(r); },
                 "freeze" => if let (Some(r), Some(c)) = (n(1), n(2)) { s.freeze = (r, c); },
                 "merge" => if let (Some(a), Some(b), Some(c), Some(d)) = (n(1), n(2), n(3), n(4)) { s.merges.push((a, b, c, d)); },
                 "cond" => if let (Some(o), Some(a), Some(b), Some(c), Some(d)) = (n(1), n(2), n(3), n(4), n(5)) { if let Some(fill) = t.get(6).and_then(|x| hex(x)) { s.cond.push(CondRule { range: (a, b, c, d), op: [CondOp::Gt, CondOp::Lt, CondOp::Eq, CondOp::Contains].get(o as usize).copied().unwrap_or(CondOp::Eq), value: t.get(7).unwrap_or(&"").to_string(), fill }); } },
@@ -354,11 +356,18 @@ impl<'a> P<'a> {
         let w: String = self.s[st..self.i].iter().collect(); if w.is_empty() { return Value::Err("#PARSE!"); }
         if let Ok(n) = w.parse::<f64>() { return Value::Num(n); }
         if self.eat("(") { return self.call(&w.to_ascii_uppercase()); }
-        match parse_ref(&w) { Some((r, c)) => self.sh.eval_in(r, c, self.seen), None => Value::Err("#NAME?") }
+        match parse_ref(&w) { Some((r, c)) => self.sh.eval_in(r, c, self.seen), None => match self.sh.names.get(&w.to_ascii_uppercase()) { Some(&(r1, c1, r2, c2)) if r1 == r2 && c1 == c2 => self.sh.eval_in(r1, c1, self.seen), Some(_) => Value::Err("#VALUE!"), None => Value::Err("#NAME?") } }
+    }
+    /// A named range used as a whole argument (`SUM(Prices)`): its range and the end position, if the name is followed by `,` or `)`.
+    fn named_arg(&self, st: usize) -> Option<((u32, u32, u32, u32), usize)> {
+        let mut j = st; while self.s.get(j).map_or(false, |c| c.is_alphanumeric() || *c == '_' || *c == '.') { j += 1; } if j == st { return None; }
+        let name: String = self.s[st..j].iter().collect(); let r = self.sh.names.get(&name.to_ascii_uppercase())?; let mut k = j; while self.s.get(k).map_or(false, |c| c.is_whitespace()) { k += 1; }
+        if matches!(self.s.get(k), Some(',') | Some(')')) { Some((*r, j)) } else { None }
     }
     /// Parse a call's arguments (each is a range, expanded, or an expression) and evaluate the function.
     fn call(&mut self, f: &str) -> Value {
         let mut groups: Vec<Vec<Value>> = vec![];
+        let mut shapes: Vec<(usize, usize)> = vec![]; // (rows, columns) of every argument, for the lookup functions
         if !self.eat(")") { loop {
             self.ws(); let st = self.i; let mut j = st; while self.s.get(j).map_or(false, |c| c.is_ascii_alphanumeric() || *c == '$') { j += 1; }
             let a: String = self.s[st..j].iter().collect();
@@ -369,9 +378,12 @@ impl<'a> P<'a> {
                     let size = |rhi: u32, chi: u32| (rhi - rlo + 1) as u64 * (chi - clo + 1) as u64;
                     if size(rhi, chi) > MAX_RANGE_CELLS { let (mr, mc) = self.sh.dims(); rhi = rhi.min(mr.saturating_sub(1)).max(rlo); chi = chi.min(mc.saturating_sub(1)).max(clo); } // huge range: only the used area matters
                     if size(rhi, chi) > MAX_RANGE_CELLS { return Value::Err("#VALUE!"); }
-                    for r in rlo..=rhi { for c in clo..=chi { g.push(self.sh.eval_in(r, c, self.seen)); } } groups.push(g); }
-            } else { let v = self.cmp(); groups.push(vec![v]); }
+                    for r in rlo..=rhi { for c in clo..=chi { g.push(self.sh.eval_in(r, c, self.seen)); } } shapes.push(((rhi - rlo + 1) as usize, (chi - clo + 1) as usize)); groups.push(g); }
+            } else if let Some((nm, end)) = self.named_arg(st) { let (r1, c1, r2, c2) = nm; self.i = end; let mut g = vec![]; let (rhi, chi) = (r2.min(r1 + 100_000), c2.min(c1 + 1000));
+                if (rhi - r1 + 1) as u64 * (chi - c1 + 1) as u64 > MAX_RANGE_CELLS { return Value::Err("#VALUE!"); } for r in r1..=rhi { for c in c1..=chi { g.push(self.sh.eval_in(r, c, self.seen)); } } shapes.push(((rhi - r1 + 1) as usize, (chi - c1 + 1) as usize)); groups.push(g);
+            } else { let v = self.cmp(); shapes.push((1, 1)); groups.push(vec![v]); }
             if self.eat(")") { break; } if !self.eat(",") { return Value::Err("#PARSE!"); } } }
+        if let Some(v) = funcs::call(f, &groups, &shapes) { return v; }
         let first = |i: usize| groups.get(i).and_then(|g| g.first()).cloned();
         match f {
             "IF" => return match first(0).map(|c| num(&c)) { Some(Ok(c)) => if c != 0. { first(1).unwrap_or(Value::Err("#VALUE!")) } else { first(2).unwrap_or(Value::Num(0.)) }, Some(Err(e)) => e, None => Value::Err("#VALUE!") },

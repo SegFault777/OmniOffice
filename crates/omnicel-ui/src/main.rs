@@ -4,6 +4,7 @@ use omni_common::config;
 use omni_shell::chrome::{self, Chrome, Item, Out};
 use omni_shell::ribbon::{self, Btn, Colors, Group, Tab};
 use omni_shell::*;
+use omnicel_core::data::{Agg, VKind};
 use omnicel_core::{col_name, parse_cond, xls, xlsx, Chart, ChartKind, CondRule, NumFmt, Sheet, Value, Workbook};
 use std::path::PathBuf;
 
@@ -29,7 +30,7 @@ fn cmd(id: &str) -> Option<&'static Cmd> { CMDS.iter().find(|c| c.id == id) }
 /// Commands as the shared chrome sees them (quick access toolbar buttons, command palette).
 fn items() -> Vec<Item> { CMDS.iter().map(|c| Item { id: c.id, label: c.label, icon: c.icon, tab: c.tab }).collect() }
 const CMDS: &[Cmd] = &[
-    c("file.new", "New", "note_add", "File", "File"), c("file.open", "Open", "folder_open", "File", "File"), c("file.save", "Save", "save", "File", "File"), c("file.saveas", "Save As", "save_as", "File", "File"),
+    c("file.new", "New", "note_add", "File", "File"), c("file.open", "Open", "folder_open", "File", "File"), c("file.save", "Save", "save", "File", "File"), c("file.saveas", "Save As", "save_as", "File", "File"), c("file.pdf", "Export PDF", "pdf", "File", "Export"),
     c("edit.undo", "Undo", "undo", "Home", "Undo"), c("edit.redo", "Redo", "redo", "Home", "Undo"),
     c("edit.cut", "Cut", "content_cut", "Home", "Clipboard"), c("edit.copy", "Copy", "content_copy", "Home", "Clipboard"), c("edit.paste", "Paste", "content_paste", "Home", "Clipboard"),
     c("fmt.bold", "Bold", "bold", "Home", "Font"), c("color.black", "Black", "text_color", "Home", "Font"), c("color.red", "Red", "text_color", "Home", "Font"), c("color.blue", "Blue", "text_color", "Home", "Font"),
@@ -39,9 +40,11 @@ const CMDS: &[Cmd] = &[
     c("edit.pastevalues", "Paste Values", "paste_special", "Home", "Clipboard"), c("edit.pastetranspose", "Transpose", "transpose", "Home", "Clipboard"),
     c("cond.add", "Highlight Rule", "cond", "Home", "Styles"), c("cond.clear", "Clear Rules", "delete", "Home", "Styles"),
     c("find.open", "Find", "find", "Home", "Find"), c("find.replace", "Replace", "replace", "Home", "Find"), c("edit.fillseries", "Fill Series", "series", "Home", "Editing"),
-    c("data.filter", "Filter", "filter", "Data", "Filter"), c("data.unfilter", "Show All", "filter", "Data", "Filter"),
+    c("data.filter", "Filter", "filter", "Data", "Filter"), c("data.unfilter", "Show All", "filter_clear", "Data", "Filter"),
+    c("data.validate", "Data Validation", "validate", "Data", "Tools"), c("data.invalid", "Find Invalid Data", "invalid", "Data", "Tools"), c("data.pivot", "Pivot Summary", "pivot", "Data", "Tools"),
+    c("name.define", "Define Name", "name_def", "Data", "Names"), c("name.delete", "Delete Name", "name_del", "Data", "Names"), c("name.list", "List Names", "name_def", "Data", "Names"), c("name.goto", "Go To", "find", "Data", "Names"),
     c("view.freeze", "Freeze Panes", "freeze", "View", "Freeze"), c("view.freezerow", "Freeze Top Row", "freeze", "View", "Freeze"), c("view.freezecol", "Freeze First Column", "freeze", "View", "Freeze"),
-    c("edit.autosum", "AutoSum", "sigma", "Home", "Editing"), c("edit.filldown", "Fill Down", "fill_down", "Home", "Editing"), c("edit.fillright", "Fill Right", "fill_right", "Home", "Editing"),
+    c("edit.autosum", "AutoSum", "sigma", "Home", "Editing"), c("edit.filldown", "Fill Down", "fill_down", "Home", "Editing"), c("edit.fillright", "Fill Right", "fill_right", "Home", "Editing"), c("edit.seriesright", "Series Right", "series_dir", "Home", "Editing"),
     c("chart.bar", "Column", "bar_chart", "Insert", "Charts"), c("chart.line", "Line", "line_chart", "Insert", "Charts"), c("chart.pie", "Pie", "pie_chart", "Insert", "Charts"), c("chart.delete", "Delete Chart", "delete", "Insert", "Charts"),
     c("cells.merge", "Merge Cells", "merge", "Home", "Cells"), c("cells.unmerge", "Unmerge", "unmerge", "Home", "Cells"), c("table.format", "Format as Table", "table_style", "Home", "Cells"), c("note.edit", "Note", "note", "Home", "Cells"), c("col.autofit", "Autofit Width", "autofit", "Home", "Cells"),
     c("row.insert", "Insert Row", "row_add", "Insert", "Cells"), c("row.delete", "Delete Row", "row_del", "Insert", "Cells"), c("col.insert", "Insert Column", "col_add", "Insert", "Cells"), c("col.delete", "Delete Column", "col_del", "Insert", "Cells"),
@@ -50,7 +53,7 @@ const CMDS: &[Cmd] = &[
     c("view.grid", "Gridlines", "grid", "View", "Show"), c("view.ribbon", "Collapse Ribbon", "collapse", "View", "Show"),
 ];
 struct Cel {
-    chrome: Chrome,
+    last_autosave: std::time::Instant, chrome: Chrome,
     /// Active sheet; the same slot in `book` holds an empty placeholder while the sheet is being edited.
     sh: Sheet, book: Vec<(String, Sheet)>, cur: usize, path: Option<PathBuf>, sel: (u32, u32), anchor: Option<(u32, u32)>, edit: Option<String>, sc: (u32, u32), dirty: bool, toast: String, undo: Vec<Sheet>, redo: Vec<Sheet>, down: bool,
     hot: Vec<(Rect, String)>, hover: (f32, f32), size: (f32, f32), tab: &'static str, collapsed: bool, rscroll: f32, rwidth: f32, grid: bool, chart: Option<usize>, chart_drag: Option<(i64, i64)>, drag_pending: bool, zoom: f32, prompt: Option<(&'static str, String, String)>, last_copy: Option<(String, (u32, u32, u32, u32))>,
@@ -59,6 +62,15 @@ impl Cel {
     fn top(&self) -> f32 { 36. + ribbon::TAB_H + if self.collapsed { 0. } else { ribbon::BODY_H } + 30. + 24. }
     fn snap(&mut self) { self.undo.push(self.sh.clone()); if self.undo.len() > 100 { self.undo.remove(0); } self.redo.clear(); self.dirty = true; }
     /// The whole workbook with the active sheet put back in its slot.
+    /// The current sheet as a landscape A4 PDF: grid, fills, bold, colours, columns that do not fit continue on further pages. Returns the bytes and the page count.
+    fn render_pdf(&self) -> (Vec<u8>, usize) { sheet_pdf(&self.sh, self.book.get(self.cur).map_or("Sheet", |b| b.0.as_str())) }
+    fn export_pdf(&mut self) {
+        self.commit(); let name = self.path.as_ref().and_then(|p| p.file_stem()).map_or("sheet".to_string(), |s| s.to_string_lossy().into_owned());
+        let Some(p) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(format!("{name}.pdf")).save_file() else { return };
+        let (b, n) = self.render_pdf(); self.toast = match std::fs::write(&p, b) { Ok(()) => format!("Exported {n} pages to PDF"), Err(e) => format!("PDF export failed: {e}") };
+    }
+    /// Write an autosave copy every 30 s (see `tick`) while there are unsaved changes; recovered at the next start without a file argument.
+    fn autosave(&mut self) { if self.dirty && self.last_autosave.elapsed() > std::time::Duration::from_secs(25) { let p = config::autosave_path("omnicel", "omc"); if let Some(d) = p.parent() { let _ = std::fs::create_dir_all(d); } let _ = std::fs::write(p, self.workbook().to_omc()); self.last_autosave = std::time::Instant::now(); } }
     fn workbook(&self) -> Workbook { let mut b = Workbook { sheets: self.book.clone() }; if let Some(s) = b.sheets.get_mut(self.cur) { s.1 = self.sh.clone(); } b }
     fn switch(&mut self, i: usize) {
         if i >= self.book.len() || i == self.cur { return; } self.commit();
@@ -67,7 +79,7 @@ impl Cel {
     }
     fn add_sheet(&mut self) { self.commit(); let n = (1..).map(|i| format!("Sheet{i}")).find(|n| !self.book.iter().any(|b| &b.0 == n)).unwrap_or_default(); self.book.push((n, Sheet::default())); self.dirty = true; let i = self.book.len() - 1; self.switch(i); }
     fn set_book(&mut self, b: Workbook) { let mut sheets = b.sheets; if sheets.is_empty() { sheets.push(("Sheet1".into(), Sheet::default())); } self.sh = std::mem::take(&mut sheets[0].1); self.book = sheets; self.cur = 0; }
-    fn commit(&mut self) { if let Some(b) = self.edit.take() { self.snap(); self.sh.set(self.sel.0, self.sel.1, &b); } }
+    fn commit(&mut self) { if let Some(b) = self.edit.take() { match self.sh.check_input(self.sel.0, self.sel.1, &b) { Ok(()) => { self.snap(); self.sh.set(self.sel.0, self.sel.1, &b); } Err(m) => self.toast = format!("Not allowed: {m}") } } }
     /// Selected range as ((top, left), (bottom, right)).
     fn range(&self) -> ((u32, u32), (u32, u32)) { let a = self.anchor.unwrap_or(self.sel); ((a.0.min(self.sel.0), a.1.min(self.sel.1)), (a.0.max(self.sel.0), a.1.max(self.sel.1))) }
     /// Rows shown on screen, top to bottom: the frozen rows, then the scrolling rows from `sc` on; hidden (filtered) rows are skipped.
@@ -121,13 +133,27 @@ impl Cel {
             p.set_extension("xlsx"); ext = "xlsx".into(); prefix = format!("{e}. "); match omnicel_core::open::save(&ext, &wb) { Ok(x) => x, Err(e) => { self.toast = e; return; } } } };
         self.path = Some(p.clone());
         config::recent_add("omnicel", &p.to_string_lossy());
-        match std::fs::write(&p, bytes) { Ok(()) => { self.dirty = false; self.toast = format!("{prefix}Saved{}", if notes.is_empty() { String::new() } else { format!(" ({})", notes.join("; ")) }); let mut r = config::recent_load("omnicel"); config::recent_push(&mut r, &p.to_string_lossy(), 8); config::recent_save("omnicel", &r); } Err(e) => self.toast = e.to_string() }
+        match std::fs::write(&p, bytes) { Ok(()) => { self.dirty = false; let _ = std::fs::remove_file(config::autosave_path("omnicel", "omc")); self.toast = format!("{prefix}Saved{}", if notes.is_empty() { String::new() } else { format!(" ({})", notes.join("; ")) }); let mut r = config::recent_load("omnicel"); config::recent_push(&mut r, &p.to_string_lossy(), 8); config::recent_save("omnicel", &r); } Err(e) => self.toast = e.to_string() }
     }
     /// Applies the text typed in the prompt; true keeps the prompt open (repeated find).
     fn apply_prompt(&mut self, kind: &str, t: &str) -> bool {
         match kind {
-            "filter" => if !t.is_empty() { let (a, b) = self.range(); let (first, last) = if self.anchor.is_some() && b.0 > a.0 { (a.0, b.0) } else { (1, self.sh.dims().0.saturating_sub(1)) };
-                self.snap(); let n = self.sh.filter_by(self.sel.1, first, last, t); self.toast = format!("{n} rows hidden (Data > Show All brings them back)"); while self.sh.hidden.contains(&self.sel.0) { self.sel.0 += 1; } self.anchor = None; },
+            "filter" => { self.snap(); let col = self.sel.1;
+                match self.sh.set_filter_criterion(col, t) { Ok(()) => { let (shown, all) = self.sh.filtered_row_count().unwrap_or((0, 0)); self.toast = format!("{shown} of {all} rows shown (Data > Show All removes the filter)"); while self.sh.hidden.contains(&self.sel.0) { self.sel.0 += 1; } self.anchor = None; }
+                    Err(e) => { self.undo.pop(); self.toast = e; } } }
+            "validate" => { let mut w = t.split_whitespace(); let (kind, rest): (Option<VKind>, Vec<&str>) = match w.next().map(|x| x.to_lowercase()).as_deref() { Some("list") => (Some(VKind::List), vec![]), Some("whole") => (Some(VKind::Whole), w.collect()), Some("decimal") => (Some(VKind::Decimal), w.collect()), Some("length") => (Some(VKind::TextLen), w.collect()), Some("none") | None => (None, vec![]), _ => { self.toast = "Use: list a,b,c | whole 1 100 | decimal 0 1 | length 1 20 | none".into(); return false; } };
+                let (r1, c1, r2, c2) = { let (a, b) = self.range(); (a.0, a.1, b.0, b.1) }; self.snap();
+                match kind { None => { self.sh.clear_validation((r1, c1, r2, c2)); self.toast = "Validation removed".into(); }
+                    Some(VKind::List) => { let items = t.trim_start()[4..].trim().to_string(); if items.is_empty() { self.undo.pop(); self.toast = "Type the allowed values: list a,b,c".into(); } else { self.sh.add_validation((r1, c1, r2, c2), VKind::List, &items, ""); self.toast = format!("Only {items} allowed"); } }
+                    Some(k) => { let (lo, hi) = (rest.first().copied().unwrap_or(""), rest.get(1).copied().unwrap_or("")); let bad = |x: &str| !x.is_empty() && x != "-" && x.parse::<f64>().is_err(); if bad(lo) || bad(hi) { self.undo.pop(); self.toast = "Bounds must be numbers (use - for no bound)".into(); } else { let f = |x: &str| if x == "-" { String::new() } else { x.to_string() }; self.sh.add_validation((r1, c1, r2, c2), k, &f(lo), &f(hi)); self.toast = "Validation set".into(); } } } }
+            "name" => { let (a, b) = self.range(); match self.sh.define_name(t.trim(), (a.0, a.1, b.0, b.1)) { Ok(()) => { self.snap(); self.toast = format!("{} = {}", t.trim().to_uppercase(), Sheet::range_text((a.0, a.1, b.0, b.1))); } Err(e) => self.toast = e } }
+            "goto" => { let t = t.trim(); let rng = self.sh.name_range(t).or_else(|| { let (a, b) = t.split_once(':').unwrap_or((t, t)); let (p, q) = (omnicel_core::parse_ref(a)?, omnicel_core::parse_ref(b)?); Some((p.0.min(q.0), p.1.min(q.1), p.0.max(q.0), p.1.max(q.1))) });
+                match rng { Some((r1, c1, r2, c2)) => { self.goto(r1 as i64, c1 as i64); self.anchor = if (r1, c1) != (r2, c2) { Some((r2, c2)) } else { None }; self.toast = format!("{}", Sheet::range_text((r1, c1, r2, c2))); } None => self.toast = format!("\"{t}\" is neither a name nor a cell reference") } }
+            "delname" => { self.snap(); if !self.sh.delete_name(t.trim()) { self.undo.pop(); self.toast = format!("No name {}", t.trim()); } else { self.toast = "Name deleted".into(); } }
+            "pivot" => { let p: Vec<&str> = t.split(',').map(str::trim).collect(); let agg = match p.get(2).map(|x| x.to_lowercase()).as_deref() { Some("sum") | None => Some(Agg::Sum), Some("count") => Some(Agg::Count), Some("average") | Some("avg") => Some(Agg::Average), _ => None };
+                match (p.first().and_then(|x| col_index(x)), p.get(1).and_then(|x| col_index(x)), agg, p.get(3).map(|x| col_index(x))) { (Some(g), Some(v), Some(agg), cross) if cross != Some(None) => { let (r1, c1, r2, c2) = self.sel_area(); self.snap();
+                        match self.sh.pivot((r1, c1, r2, c2), g, cross.flatten(), v, agg, (r1, c2 + 2)) { Ok((rows, cols)) => { self.sel = (r1, c2 + 2); self.anchor = Some((r1 + rows - 1, c2 + 1 + cols)); self.toast = format!("Pivot summary written at {}{} (live formulas)", col_name(c2 + 2), r1 + 1); } Err(e) => { self.undo.pop(); self.toast = e; } } }
+                    _ => self.toast = "Type: group column, value column, sum|count|average [, cross column] - e.g. A, C, sum, B".into() } }
             "cond" => match parse_cond(t) { Some((op, value)) => { self.snap(); let (a, b) = self.range(); self.sh.cond.push(CondRule { range: (a.0, a.1, b.0, b.1), op, value, fill: 0xFFEB9C }); }
                 None => self.toast = "Use >100, <5, =text or ~part of text".into() },
             "replace" => match t.split_once("=>") { Some((f, w)) => { self.snap(); let n = self.sh.find_replace(f.trim(), w.trim(), false); self.toast = format!("Replaced in {n} cells"); } None => self.toast = "Type: find => replacement".into() },
@@ -186,8 +212,20 @@ impl Cel {
                 self.snap(); let (rows, cols) = self.sh.paste_tsv(a.0, a.1, &t); self.sel = a; self.anchor = Some((a.0 + rows.saturating_sub(1), a.1 + cols.saturating_sub(1))); },
             "find.open" => self.prompt = Some(("find", "Find (Enter = next match, Esc = close)".into(), String::new())),
             "find.replace" => self.prompt = Some(("replace", "Replace in all cells: find => replacement".into(), String::new())),
-            "data.filter" => self.prompt = Some(("filter", format!("Show only rows where column {} equals (empty = cancel):", col_name(self.sel.1)), String::new())),
-            "data.unfilter" => { self.snap(); self.sh.hidden.clear(); }
+            "data.filter" => { if self.sh.filter.is_none() { let area = self.sel_area(); if let Err(e) = self.sh.set_filter(area) { self.toast = e; return; } }
+                let vals = self.sh.filter_values(self.sel.1); let sample: Vec<String> = vals.iter().take(8).cloned().collect();
+                let cur = self.sh.filter.as_ref().and_then(|f| f.crit.get(&self.sel.1).cloned()).unwrap_or_default();
+                self.prompt = Some(("filter", format!("Filter column {}: text, >5, <=10, <>x (empty = remove). Values: {}{}", col_name(self.sel.1), sample.join(", "), if vals.len() > 8 { ", ..." } else { "" }), cur)); }
+            "data.validate" => self.prompt = Some(("validate", "Validation for the selection: list a,b,c | whole 1 100 | decimal 0 1 | length 1 20 | none".into(), String::new())),
+            "data.invalid" => { let bad = self.sh.invalid_cells(); match bad.first() { Some(&(r, c)) => { self.goto(r as i64, c as i64); self.anchor = None; self.toast = format!("{} cells break their validation rule (first one selected)", bad.len()); } None => self.toast = "All cells follow their validation rules".into() } }
+            "data.pivot" => self.prompt = Some(("pivot", "Pivot summary of the selection: group column, value column, sum|count|average [, cross column] - e.g. A, C, sum, B".into(), String::new())),
+            "name.define" => { let (a, b) = self.range(); self.prompt = Some(("name", format!("Name for {}:", Sheet::range_text((a.0, a.1, b.0, b.1))), String::new())); }
+            "name.delete" => self.prompt = Some(("delname", "Name to delete:".into(), String::new())),
+            "name.goto" => self.prompt = Some(("goto", "Go to a name or a cell/range (Qty, B7, C2:D9):".into(), String::new())),
+            "name.list" => self.toast = if self.sh.names.is_empty() { "No names defined (Data > Define Name)".into() } else { self.sh.names.iter().map(|(n, r)| format!("{n} = {}", Sheet::range_text(*r))).collect::<Vec<_>>().join("   ") },
+            "edit.seriesright" => { self.snap(); self.sh.fill_series_dir(a.0, a.1, b.0, b.1.max(a.1 + 1), false); }
+            "file.pdf" => self.export_pdf(),
+            "data.unfilter" => { self.snap(); self.sh.clear_filter(); self.sh.hidden.clear(); }
             "cond.add" => self.prompt = Some(("cond", "Highlight cells in the selection: >100   <5   =text   ~part of text".into(), String::new())),
             "cond.clear" => { self.snap(); self.sh.cond.clear(); }
             "view.freeze" => { self.snap(); self.sh.freeze = if self.sh.freeze == (0, 0) { (self.sel.0, self.sel.1) } else { (0, 0) }; }
@@ -250,6 +288,7 @@ impl Cel {
     }
 }
 impl App for Cel {
+    fn tick(&mut self) -> bool { self.autosave(); false }
     fn title(&self) -> String { format!("{}{} - OmniCel {}", self.path.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("Untitled"), if self.dirty { " *" } else { "" }, omni_common::BUILD_ID) }
     fn draw(&mut self, cv: &Canvas, w: f32, h: f32) {
         self.size = (w, h); self.hot.clear(); fill(cv, Rect::new(0., 0., w, h), 0xFFFFFF);
@@ -361,12 +400,37 @@ impl App for Cel {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let chrome = Chrome::new(GREEN, config::config_dir().join("omnicel-qat.txt"), &["file.save", "edit.undo", "edit.redo"], &QAT_OPTIONS, "view.ribbon", &|l| cmd(l).is_some());
     let mut a = Cel { chrome, sh: Sheet::default(), book: vec![("Sheet1".into(), Sheet::default())], cur: 0, path: None, sel: (0, 0), anchor: None, edit: None, sc: (0, 0), dirty: false, toast: String::new(), undo: vec![], redo: vec![], down: false, hot: vec![], hover: (0., 0.), size: (1180., 760.),
-        tab: "Home", collapsed: false, rscroll: 0., rwidth: 0., grid: true, chart: None, chart_drag: None, drag_pending: false, zoom: 1.0, prompt: None, last_copy: None };
+        tab: "Home", collapsed: false, rscroll: 0., rwidth: 0., grid: true, chart: None, chart_drag: None, drag_pending: false, zoom: 1.0, prompt: None, last_copy: None, last_autosave: std::time::Instant::now() };
     if let Some(p) = std::env::args().nth(1) { a.load(PathBuf::from(p)); }
+    else if let Ok(b) = std::fs::read(config::autosave_path("omnicel", "omc")) { if let Ok(w) = omnicel_core::open::load("omc", &b) { a.set_book(w); a.dirty = true; a.toast = "Recovered unsaved work (autosave)".into(); } }
     run(a, "OmniCel")
 }
+fn sheet_pdf(sh: &Sheet, name: &str) -> (Vec<u8>, usize) {
+    let (pw, ph, m, k, rh) = (842f32, 595f32, 36f32, 0.75f32, 18f32); let (rows, cols) = sh.dims(); let (rows, cols) = (rows.max(1), cols.max(1));
+    let cw: Vec<f32> = (0..cols).map(|c| sh.col_width(c) * k).collect(); let vis: Vec<u32> = (0..rows).filter(|r| !sh.hidden.contains(r)).collect();
+    let mut chunks: Vec<Vec<u32>> = vec![vec![]]; let mut w = 0.; for c in 0..cols { if w + cw[c as usize] > pw - 2. * m && !chunks.last().unwrap().is_empty() { chunks.push(vec![]); w = 0.; } chunks.last_mut().unwrap().push(c); w += cw[c as usize]; }
+    let per = (((ph - 2. * m - 14.) / rh).floor() as usize).max(1); let mut buf: Vec<u8> = vec![]; let mut pages = 0usize;
+    { let mut doc = skia_safe::pdf::new_document(&mut buf, None);
+      for rs in vis.chunks(per) { for cc in &chunks {
+        let mut page = doc.begin_page((pw, ph), None); pages += 1;
+        { let cv = page.canvas(); let mut y = m;
+          for &r in rs { let mut x = m; for &c in cc { let f = sh.fmt(r, c); let rect = Rect::new(x, y, x + cw[c as usize], y + rh);
+              if let Some(fc) = f.fill { fill(cv, rect, fc); } stroke(cv, rect, 0xBFC5CE, 0.5);
+              let s = sh.display(r, c); if !s.is_empty() { cv.save(); cv.clip_rect(rect, None, true); let tw = measure(&s, 10., f.bold); let right = f.align == 3 || (f.align == 0 && matches!(sh.eval(r, c), Value::Num(_)));
+                  let tx = if f.align == 2 { x + (rect.width() - tw) / 2. } else if right { x + rect.width() - tw - 3. } else { x + 3. }; text(cv, &s, tx, y + 13., 10., f.bold, f.color.unwrap_or(0x222222)); cv.restore(); }
+              x += cw[c as usize]; } y += rh; }
+          text(cv, &format!("{name}   page {pages}"), m, ph - m + 14., 8., false, 0x888888); }
+        doc = page.end_page(); } }
+      doc.close(); }
+    (buf, pages)
+}
+
 #[cfg(test)]
 mod tests { use super::*;
+    #[test] fn sheet_pdf_paginates_and_keeps_text() {
+        let mut sh = Sheet::default(); for r in 0..80 { sh.set(r, 0, &format!("row {r} 한글")); sh.set(r, 1, &r.to_string()); } for c in 0..12 { sh.set(0, c + 2, &format!("col{c}")); } sh.hidden.insert(5);
+        let (b, n) = sheet_pdf(&sh, "Data"); assert!(n >= 4, "{n} pages (rows and columns continue on more pages)"); assert_eq!(&b[..5], b"%PDF-");
+        if let Ok(f) = std::env::var("OMNI_PDF_OUT") { std::fs::write(f, &b).unwrap(); } }
     #[test] fn transpose() { assert_eq!(transpose_tsv("a\tb\tc\nd\te\n"), "a\td\nb\te\nc\t"); }
     #[test] fn command_icons_exist() { for c in CMDS { assert!(has_icon(c.icon), "{} -> {}", c.id, c.icon); } for t in TABS { assert!(CMDS.iter().any(|c| c.tab == t), "{t}"); } }
 }

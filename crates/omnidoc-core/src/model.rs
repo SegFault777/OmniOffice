@@ -37,7 +37,9 @@ pub struct Para { pub style: Style, pub align: Align, pub runs: Vec<Run>, pub ta
     /// Space above / below the paragraph in points.
     pub before: Option<u16>, pub after: Option<u16>,
     /// Start this paragraph on a new page.
-    pub page_break: bool }
+    pub page_break: bool,
+    /// Left indent in points, and the extra indent of the first line in points (negative = hanging indent; saved and loaded, not drawn yet).
+    pub left: u16, pub first: i16 }
 impl Para {
     pub fn plain(t: &str) -> Para { Para { runs: vec![Run::plain(t)], ..Default::default() } }
     pub fn text(&self) -> String { self.runs.iter().map(|r| r.text.as_str()).collect() }
@@ -88,7 +90,7 @@ impl Page {
     pub fn portrait(self) -> Page { Page { w_mm: self.w_mm.min(self.h_mm), h_mm: self.w_mm.max(self.h_mm), ..self } }
     pub fn is_landscape(&self) -> bool { self.w_mm > self.h_mm }
 }
-/// A document. `header`/`footer` are single lines; `{page}` is replaced by the page number.
+/// A document. `header`/`footer` are single lines; `{page}` is replaced by the page number and `{pages}` by the number of pages.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Doc { pub paras: Vec<Para>, pub header: String, pub footer: String, pub page: Page, pub props: Props }
 /// Document properties (File > Properties).
@@ -103,4 +105,16 @@ impl Doc {
     }
     pub fn plain(&self) -> String { self.paras.iter().map(|p| p.text() + "\n").collect() }
     pub fn words(&self) -> usize { self.paras.iter().map(|p| p.text().split_whitespace().count()).sum() }
+}
+
+/// Pieces of a header / footer line: text, the page number field, the page count field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HfPart<'a> { Text(&'a str), Page, Pages }
+/// Split `{page}` and `{pages}` out of a header or footer line.
+pub fn hf_parts(t: &str) -> Vec<HfPart<'_>> {
+    let mut v = vec![]; let mut rest = t;
+    while let Some(i) = rest.find('{') { let tail = &rest[i..];
+        let (tok, part) = if tail.starts_with("{pages}") { (7, HfPart::Pages) } else if tail.starts_with("{page}") { (6, HfPart::Page) } else { v.push(HfPart::Text(&rest[..i + 1])); rest = &rest[i + 1..]; continue };
+        if i > 0 { v.push(HfPart::Text(&rest[..i])); } v.push(part); rest = &rest[i + tok..]; }
+    if !rest.is_empty() { v.push(HfPart::Text(rest)); } v
 }

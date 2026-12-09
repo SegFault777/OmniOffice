@@ -117,18 +117,20 @@ impl App {
         let mut para = b.build(); para.layout(w); para
     }
     fn ncols(&self, i: usize) -> usize { self.ed.table_block(i).map_or(1, |(s, e)| (s..=e).map(|k| self.ed.doc.paras[k].cells().len()).max().unwrap_or(1)) }
+    /// Left margin of paragraph `i` in pixels at the current zoom.
+    fn lx(&self, i: usize) -> f32 { self.ed.doc.paras.get(i).map_or(0., |p| p.left as f32 * 1.333 * self.zoom) }
     fn locate(&self, pos: (usize, usize)) -> (f32, f32, f32) {
         let (para, top) = &self.lay[pos.0]; let t = self.ed.doc.paras[pos.0].text();
         let mut u = u16of(&t, pos.1); if pos.0 == self.ed.cur.0 { u += u16len(&self.preedit); }
-        if t.is_empty() && self.preedit.is_empty() { return (0., *top, para.height()); }
+        if t.is_empty() && self.preedit.is_empty() { return (self.lx(pos.0), *top, para.height()); }
         let r = if u == 0 { para.get_rects_for_range(0..1, RectHeightStyle::Max, RectWidthStyle::Tight).first().map(|b| (b.rect.left, b.rect)) }
                 else { para.get_rects_for_range(u - 1..u, RectHeightStyle::Max, RectWidthStyle::Tight).first().map(|b| (b.rect.right, b.rect)) };
-        r.map_or((0., *top, para.height()), |(x, r)| (x, top + r.top, r.height()))
+        r.map_or((self.lx(pos.0), *top, para.height()), |(x, r)| (x + self.lx(pos.0), top + r.top, r.height()))
     }
     fn hit(&self, x: f32, y: f32) -> (usize, usize) {
         for (i, (p, top)) in self.lay.iter().enumerate() {
             if y < top + p.height() || i + 1 == self.lay.len() {
-                let t = self.ed.doc.paras[i].text(); let u = p.get_glyph_position_at_coordinate((x, y - top)).position.max(0) as usize;
+                let t = self.ed.doc.paras[i].text(); let u = p.get_glyph_position_at_coordinate((x - self.lx(i), y - top)).position.max(0) as usize;
                 return (i, charof(&t, u).min(t.chars().count()));
             }
         }
@@ -175,7 +177,7 @@ impl App {
             "edit.pasteplain" => if let Ok(t) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) { self.ed.insert_plain(&t); },
             "link.set" => { let cur = self.ed.link_at(self.ed.cur).unwrap_or_else(|| "https://".into()); self.prompt = Some(("link", "Link address (empty = cancel)".into(), cur)); }
             "file.pdf" => self.export_pdf(),
-            "header.edit" => self.prompt = Some(("header", "Header text ({page} = page number)".into(), self.ed.doc.header.clone())),
+            "header.edit" => self.prompt = Some(("header", "Header text ({page} = page number, {pages} = number of pages)".into(), self.ed.doc.header.clone())),
             "font.name" => { let cur = self.ed.font_at_cursor().unwrap_or_default(); self.prompt = Some(("font", "Font family (empty = default)".into(), cur)); }
             "para.before" => { let v = self.ed.doc.paras.get(self.ed.cur.0).and_then(|p| p.before).unwrap_or(0); self.prompt = Some(("before", "Space before paragraph in points (0 = none)".into(), v.to_string())); }
             "para.after" => { let v = self.ed.doc.paras.get(self.ed.cur.0).and_then(|p| p.after).unwrap_or(0); self.prompt = Some(("after", "Space after paragraph in points (0 = none)".into(), v.to_string())); }
@@ -183,7 +185,7 @@ impl App {
             "view.fitwidth" | "view.fitpage" => { let (pw, ph, _) = self.page_px(); let (w, h) = (self.win_w, self.win_h); let nav = if self.nav && !self.focus { 230. } else { 0. };
                 let zw = (w - nav - 48.) / pw.max(1.); let zh = (h - self.body_top() - 24. - 60.) / ph.max(1.);
                 self.zoom = (if id == "view.fitwidth" { zw } else { zw.min(zh) }).clamp(0.5, 3.); self.scroll = 0.; }
-            "footer.edit" => self.prompt = Some(("footer", "Footer text ({page} = page number)".into(), self.ed.doc.footer.clone())),
+            "footer.edit" => self.prompt = Some(("footer", "Footer text ({page} = page number, {pages} = number of pages)".into(), self.ed.doc.footer.clone())),
             "view.manuscript" => { self.manuscript = !self.manuscript; self.toast = if self.manuscript { "Manuscript paper view (read only, Esc to leave)".into() } else { String::new() }; }
             "file.new" => { self.ed = Editor::new(Doc::default()); self.path = None; self.manuscript = false; }
             "file.open" => self.open(), "file.save" => self.save(false), "file.saveas" => self.save(true),
@@ -194,7 +196,7 @@ impl App {
             "view.marks" => self.marks = !self.marks, "image.insert" => self.insert_image(), "spell.toggle" => self.toggle_spell(), "tools.stats" => self.stats = !self.stats, "palette.open" => self.chrome.open_palette(),
             "edit.copy" | "edit.cut" => { let t = self.ed.selected_text(); if !t.is_empty() { if let Ok(mut c) = arboard::Clipboard::new() { let _ = c.set_text(t); } if id == "edit.cut" { self.ed.delete_selection(); } } }
             "edit.paste" => if let Ok(t) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) { self.ed.insert(&t); },
-            _ => { cmd::exec(&mut self.ed, id); }
+            _ => { cmd::exec(&mut self.ed, id); if !self.ed.msg.is_empty() { self.toast = std::mem::take(&mut self.ed.msg); } }
         }
         self.follow = true;
     }
@@ -316,7 +318,7 @@ impl App {
         self.lay.clear(); let mut y = 0.;
         for i in 0..self.ed.doc.paras.len() {
             let p = self.ed.doc.paras[i].clone();
-            let pa = self.build(&p, inner, (i == pre).then_some(self.ed.cur.1), self.ncols(i));
+            let pa = self.build(&p, (inner - p.left as f32 * 1.333 * self.zoom).max(40.), (i == pre).then_some(self.ed.cur.1), self.ncols(i));
             let next_page = |y: f32| ((y / stride).floor() + 1.) * stride;
             if y % stride > pch { y = next_page(y); }
             if p.page_break && i > 0 && y % stride > 1. { y = next_page(y); }
@@ -345,13 +347,13 @@ impl App {
             let mut page = doc.begin_page((pw * 0.75, ph * 0.75), None);
             { let c = page.canvas(); c.scale((0.75, 0.75));
               for (txt, yy) in [(&self.ed.doc.header, mg * 0.42), (&self.ed.doc.footer, ph - mg * 0.62)] { if txt.is_empty() { continue; }
-                  let s = txt.replace("{page}", &(k + 1).to_string()); let tw = hf.measure_str(&s, None).0; text(c, &hf, &s, (pw - tw) / 2., yy, 0x8A9099); }
+                  let s = txt.replace("{pages}", &pages.to_string()).replace("{page}", &(k + 1).to_string()); let tw = hf.measure_str(&s, None).0; text(c, &hf, &s, (pw - tw) / 2., yy, 0x8A9099); }
               for (i, (pa, ty)) in self.lay.iter().enumerate() {
                   if *ty < k as f32 * stride - 1. || *ty >= (k + 1) as f32 * stride - 1. { continue; }
-                  let (ox, oy) = (mg, mg + ty - k as f32 * stride); let para = &self.ed.doc.paras[i]; pa.paint(c, (ox, oy));
+                  let (ox, oy) = (mg, mg + ty - k as f32 * stride); let para = &self.ed.doc.paras[i]; pa.paint(c, (ox + self.lx(i), oy));
                   if para.table { let n = self.ncols(i); let colw = inner / n as f32; let mut lp = Paint::default(); lp.set_style(PaintStyle::Stroke); lp.set_stroke_width(1.); lp.set_color(col(0x9AA0A9));
                       c.draw_rect(Rect::new(ox - 6., oy, ox + inner, oy + pa.height()), &lp); for j in 1..n { let vx = ox + j as f32 * colw - 7.; c.draw_line((vx, oy), (vx, oy + pa.height()), &lp); } }
-                  if let Some(img) = &para.image { if let Some(r) = pa.get_rects_for_range(0..1, RectHeightStyle::Max, RectWidthStyle::Tight).first() { draw_img(c, img, r.rect.with_offset((ox, oy))); } }
+                  if let Some(img) = &para.image { if let Some(r) = pa.get_rects_for_range(0..1, RectHeightStyle::Max, RectWidthStyle::Tight).first() { draw_img(c, img, r.rect.with_offset((ox + self.lx(i), oy))); } }
               } }
             doc = page.end_page();
           }
@@ -412,7 +414,7 @@ impl App {
           for k in 0..pages { let sheet_y = page.top + k as f32 * stride;
             if sheet_y > h || sheet_y + stride < top { continue; }
             for (txt, yy) in [(&self.ed.doc.header, sheet_y + mz * 0.42), (&self.ed.doc.footer, sheet_y + stride - mz * 0.62)] { if txt.is_empty() { continue; }
-                let s = txt.replace("{page}", &(k + 1).to_string()); let tw = hf.measure_str(&s, None).0; text(c, &hf, &s, cx - tw / 2., yy, 0x8A9099); }
+                let s = txt.replace("{pages}", &pages.to_string()).replace("{page}", &(k + 1).to_string()); let tw = hf.measure_str(&s, None).0; text(c, &hf, &s, cx - tw / 2., yy, 0x8A9099); }
             if k >= 1 && sheet_y > top && sheet_y < h {
                 let mut p = Paint::default(); p.set_color(col(t.line)); c.draw_rect(Rect::new(self.page_x, sheet_y - 1., self.page_x + page_w, sheet_y + 1.), &p);
                 text(c, &f, &format!("Page {}", k + 1), self.page_x + page_w - 70., sheet_y + 6., 0x8A9099); } } }
@@ -422,19 +424,19 @@ impl App {
             for i in a.0..=b.0 {
                 let tx = self.ed.doc.paras[i].text(); let (s, e) = (if i == a.0 { a.1 } else { 0 }, if i == b.0 { b.1 } else { tx.chars().count() });
                 for bx in self.lay[i].0.get_rects_for_range(u16of(&tx, s)..u16of(&tx, e).max(u16of(&tx, s) + 1), RectHeightStyle::Max, RectWidthStyle::Tight) {
-                    let r = bx.rect.with_offset((ox, oy + self.lay[i].1)); let mut p = Paint::default(); p.set_color(Color::from_argb(90, (t.accent >> 16) as u8, (t.accent >> 8) as u8, t.accent as u8)); c.draw_rect(r, &p);
+                    let r = bx.rect.with_offset((ox + self.lx(i), oy + self.lay[i].1)); let mut p = Paint::default(); p.set_color(Color::from_argb(90, (t.accent >> 16) as u8, (t.accent >> 8) as u8, t.accent as u8)); c.draw_rect(r, &p);
                 }
             }
         }
-        for (p, ty) in &self.lay { p.paint(c, (ox, oy + ty)); }
+        for (i, (p, ty)) in self.lay.iter().enumerate() { p.paint(c, (ox + self.lx(i), oy + ty)); }
         for (i, (pa, ty)) in self.lay.iter().enumerate() {
             let (top_y, para) = (oy + ty, &self.ed.doc.paras[i]); if top_y > h || top_y + pa.height() < top { continue; }
             if para.table { let n = self.ncols(i); let colw = inner / n as f32; let bx = Rect::new(ox - 6., top_y, ox + inner, top_y + pa.height());
                 let mut lp = Paint::default(); lp.set_style(PaintStyle::Stroke); lp.set_stroke_width(1.); lp.set_color(col(0x9AA0A9)); c.draw_rect(bx, &lp);
                 for k in 1..n { let vx = ox + k as f32 * colw - 7.; c.draw_line((vx, top_y), (vx, top_y + pa.height()), &lp); } }
-            if let Some(img) = &para.image { if let Some(r) = pa.get_rects_for_range(0..1, RectHeightStyle::Max, RectWidthStyle::Tight).first() { draw_img(c, img, r.rect.with_offset((ox, top_y))); } }
+            if let Some(img) = &para.image { if let Some(r) = pa.get_rects_for_range(0..1, RectHeightStyle::Max, RectWidthStyle::Tight).first() { draw_img(c, img, r.rect.with_offset((ox + self.lx(i), top_y))); } }
             if self.spell_on && para.image.is_none() && !para.table && i != self.ed.cur.0 { if let Some(d) = &self.spell { let tx = para.text();
-                for (s0, e0) in d.misspelled(&tx) { for bx in pa.get_rects_for_range(u16of(&tx, s0)..u16of(&tx, e0), RectHeightStyle::Max, RectWidthStyle::Tight) { squiggle(c, bx.rect.with_offset((ox, top_y))); } } } }
+                for (s0, e0) in d.misspelled(&tx) { for bx in pa.get_rects_for_range(u16of(&tx, s0)..u16of(&tx, e0), RectHeightStyle::Max, RectWidthStyle::Tight) { squiggle(c, bx.rect.with_offset((ox + self.lx(i), top_y))); } } } }
         }
         let (cx, cy, ch) = self.locate(self.ed.cur); let mut p = Paint::default(); p.set_color(col(t.ink)); c.draw_rect(Rect::new(ox + cx, oy + cy, ox + cx + 1.5, oy + cy + ch), &p);
         self.ime_pos = (ox + cx, oy + cy + ch); st = (cy, ph, pages);

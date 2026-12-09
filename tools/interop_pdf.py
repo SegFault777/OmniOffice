@@ -5,7 +5,7 @@ import os, subprocess, sys, tempfile
 T = tempfile.mkdtemp()
 def text(path):
     r = subprocess.run(["cargo", "run", "-q", "-p", "omnidoc-core", "--example", "doc_tool", "--", "text", path], capture_output=True, text=True)
-    return r.returncode, r.stdout + r.stderr
+    return r.returncode, r.stdout if r.returncode == 0 else r.stdout + r.stderr
 def check(name, ok, extra=""):
     print(("ok   " if ok else "FAIL ") + name + ("" if ok else "\n" + extra))
     if not ok: sys.exit(1)

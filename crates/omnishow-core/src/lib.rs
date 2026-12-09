@@ -40,9 +40,9 @@ impl Shape {
     }
 }
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Slide { pub title: String, pub bullets: Vec<String>, pub notes: String, pub layout: Layout, pub transition: Transition, pub shapes: Vec<Shape>, /** hidden slides are skipped in the slide show */ pub hidden: bool }
+pub struct Slide { pub title: String, pub bullets: Vec<String>, pub notes: String, pub layout: Layout, pub transition: Transition, pub shapes: Vec<Shape>, /** hidden slides are skipped in the slide show */ pub hidden: bool, /** seconds after which the slide show moves on by itself (None = on click) */ pub advance: Option<u32> }
 #[derive(Clone, Debug, PartialEq)]
-pub struct Deck { pub slides: Vec<Slide>, pub theme: Theme, pub numbers: bool, /** footer text shown on every slide (empty = none) */ pub footer: String, /** show today's date on every slide */ pub date: bool }
+pub struct Deck { pub slides: Vec<Slide>, pub theme: Theme, pub numbers: bool, /** footer text shown on every slide (empty = none) */ pub footer: String, /** show today's date on every slide */ pub date: bool, /** standard 4:3 slides instead of widescreen 16:9 */ pub four_three: bool }
 impl Slide {
     /// Move shape `i` to the front (top of the stack) or the back; returns its new index.
     /// Spread the shapes of the slide evenly: the first and the last (by position) stay, the ones between get equal gaps.
@@ -57,6 +57,14 @@ impl Slide {
         for &i in &ord { let sh = &mut self.shapes[i]; if horizontal { sh.x = at; } else { sh.y = at; } at += size(&self.shapes[i]) + gap; }
         true
     }
+    /// Align all shapes of the slide to each other (to the box around all of them): left, center, right, top, middle or bottom. Needs two or more shapes.
+    pub fn align_all(&mut self, how: &str) -> bool {
+        if self.shapes.len() < 2 { return false; }
+        let (l, t) = (self.shapes.iter().map(|s| s.x).fold(f32::MAX, f32::min), self.shapes.iter().map(|s| s.y).fold(f32::MAX, f32::min));
+        let (r, b) = (self.shapes.iter().map(|s| s.x + s.w).fold(f32::MIN, f32::max), self.shapes.iter().map(|s| s.y + s.h).fold(f32::MIN, f32::max));
+        for s in &mut self.shapes { match how { "left" => s.x = l, "right" => s.x = r - s.w, "center" => s.x = (l + r) / 2. - s.w / 2., "top" => s.y = t, "bottom" => s.y = b - s.h, "middle" => s.y = (t + b) / 2. - s.h / 2., _ => return false } }
+        true
+    }
     /// Align shape `i` to an edge or the middle of the slide (`how`: left, center, right, top, middle, bottom).
     pub fn align(&mut self, i: usize, how: &str) {
         let Some(sh) = self.shapes.get_mut(i) else { return };
@@ -64,7 +72,7 @@ impl Slide {
     }
     pub fn restack(&mut self, i: usize, front: bool) -> usize { let s = self.shapes.remove(i); if front { self.shapes.push(s); self.shapes.len() - 1 } else { self.shapes.insert(0, s); 0 } }
 }
-impl Default for Deck { fn default() -> Self { Deck { slides: vec![Slide { title: "Untitled".into(), ..Default::default() }], theme: Theme::Office, numbers: false, footer: String::new(), date: false } } }
+impl Default for Deck { fn default() -> Self { Deck { slides: vec![Slide { title: "Untitled".into(), ..Default::default() }], theme: Theme::Office, numbers: false, footer: String::new(), date: false, four_three: false } } }
 impl Deck {
     pub fn to_markdown(&self) -> String { self.to_markdown_media().0 }
     /// Markdown plus the media files (name, bytes) referenced by image shapes.
@@ -74,12 +82,14 @@ impl Deck {
         if self.numbers { o.push_str("<!-- slide-numbers: on -->\n"); }
         if !self.footer.is_empty() { o.push_str(&format!("<!-- footer: {} -->\n", self.footer.replace('\n', " "))); }
         if self.date { o.push_str("<!-- date: on -->\n"); }
+        if self.four_three { o.push_str("<!-- size: 4:3 -->\n"); }
         for (i, s) in self.slides.iter().enumerate() {
             if i > 0 { o.push_str("---\n"); }
             o.push_str(&format!("# {}\n", s.title));
             if s.layout != Layout::Content { o.push_str(&format!("<!-- layout: {} -->\n", s.layout.name())); }
             if s.transition != Transition::None { o.push_str(&format!("<!-- transition: {} -->\n", s.transition.name())); }
             if s.hidden { o.push_str("<!-- hidden: yes -->\n"); }
+            if let Some(a) = s.advance { o.push_str(&format!("<!-- advance: {a} -->\n")); }
             for sh in &s.shapes {
                 let mut text = sh.text.replace('\n', " ");
                 if let (ShapeKind::Image, Some(d)) = (sh.kind, &sh.image) { text = format!("media/img{}.{}", media.len() + 1, omni_common::image::ext(d).unwrap_or("bin")); media.push((text.clone(), d.clone())); }
@@ -92,7 +102,7 @@ impl Deck {
     pub fn from_markdown(s: &str) -> Deck { Deck::from_markdown_media(s, None) }
     /// Parse deck markdown; `media` resolves `media/...` names of image shapes to bytes.
     pub fn from_markdown_media(s: &str, media: Option<&dyn Fn(&str) -> Option<Vec<u8>>>) -> Deck {
-        let (mut slides, mut cur, mut theme, mut numbers) = (vec![], None::<Slide>, Theme::Office, false); let (mut footer, mut date) = (String::new(), false);
+        let (mut slides, mut cur, mut theme, mut numbers) = (vec![], None::<Slide>, Theme::Office, false); let (mut footer, mut date, mut four_three) = (String::new(), false, false);
         let flush = |c: &mut Option<Slide>, slides: &mut Vec<Slide>| if let Some(x) = c.take() { slides.push(x); };
         for l in s.replace("\r\n", "\n").lines() {
             if l.trim() == "---" { flush(&mut cur, &mut slides); continue; }
@@ -100,10 +110,11 @@ impl Deck {
             if let Some(d) = l.trim().strip_prefix("<!--").and_then(|x| x.strip_suffix("-->")) {
                 let (k, v) = d.split_once(':').map_or((d.trim(), ""), |(k, v)| (k.trim(), v.trim()));
                 match k {
-                    "theme" => theme = Theme::parse(v).unwrap_or_default(), "slide-numbers" => numbers = v == "on", "footer" => footer = v.to_string(), "date" => date = v == "on",
+                    "theme" => theme = Theme::parse(v).unwrap_or_default(), "slide-numbers" => numbers = v == "on", "footer" => footer = v.to_string(), "date" => date = v == "on", "size" => four_three = v == "4:3",
                     "layout" => if let Some(x) = Layout::parse(v) { cur.get_or_insert_with(Slide::default).layout = x; },
                     "transition" => if let Some(x) = Transition::parse(v) { cur.get_or_insert_with(Slide::default).transition = x; },
                     "hidden" => cur.get_or_insert_with(Slide::default).hidden = matches!(v, "yes" | "true" | "1"),
+                    "advance" => cur.get_or_insert_with(Slide::default).advance = v.parse::<u32>().ok().filter(|s| (1..=86400).contains(s)),
                     "shape" => { let t: Vec<&str> = v.splitn(6, ' ').collect(); let f = |i: usize| t.get(i).and_then(|x| x.parse::<f32>().ok());
                         if let (Some(k), Some(x), Some(y), Some(w), Some(h)) = (t.first().and_then(|k| ShapeKind::parse(k)), f(1), f(2), f(3), f(4)) { cur.get_or_insert_with(Slide::default).shapes.push({
                             let rest = t.get(5).unwrap_or(&"").to_string();
@@ -119,7 +130,7 @@ impl Deck {
             else if !l.trim().is_empty() { c.bullets.push(l.trim().to_string()); }
         }
         flush(&mut cur, &mut slides);
-        if slides.is_empty() { Deck { theme, numbers, footer, date, ..Deck::default() } } else { Deck { slides, theme, numbers, footer, date } }
+        if slides.is_empty() { Deck { theme, numbers, footer, date, four_three, ..Deck::default() } } else { Deck { slides, theme, numbers, footer, date, four_three } }
     }
     /// Build a deck from a document outline: each top-level heading becomes a slide, deeper headings become bullets.
     pub fn from_outline(items: &[(u8, String)]) -> Deck {
@@ -142,11 +153,11 @@ impl Deck {
 mod tests { use super::*;
     #[test] fn roundtrip_directives_and_outline() {
         let png = { let mut p = vec![0x89, b'P', b'N', b'G', 13, 10, 26, 10, 0, 0, 0, 13, b'I', b'H', b'D', b'R']; p.extend(200u32.to_be_bytes()); p.extend(100u32.to_be_bytes()); p.extend([8, 6, 0, 0, 0]); p };
-        let d = Deck { theme: Theme::Ocean, numbers: true, footer: "Footer 한글".into(), date: true, slides: vec![
-            Slide { hidden: false, title: "Hi 한글".into(), bullets: vec!["a".into(), "b".into()], notes: "say\nmore".into(), layout: Layout::Title, transition: Transition::Fade, shapes: vec![Shape { text: "box 안".into(), color: Some(0x2E7D32), ..Shape::new(ShapeKind::Rect) }, Shape { x: 0.0625, ..Shape::new(ShapeKind::Line) }, Shape { x: 0.25, y: 0.25, w: 0.5, h: 0.5, ..Shape::picture(png.clone()).unwrap() }] },
+        let d = Deck { theme: Theme::Ocean, numbers: true, footer: "Footer 한글".into(), date: true, four_three: false, slides: vec![
+            Slide { hidden: false, advance: None, title: "Hi 한글".into(), bullets: vec!["a".into(), "b".into()], notes: "say\nmore".into(), layout: Layout::Title, transition: Transition::Fade, shapes: vec![Shape { text: "box 안".into(), color: Some(0x2E7D32), ..Shape::new(ShapeKind::Rect) }, Shape { x: 0.0625, ..Shape::new(ShapeKind::Line) }, Shape { x: 0.25, y: 0.25, w: 0.5, h: 0.5, ..Shape::picture(png.clone()).unwrap() }] },
             Slide { title: "Two".into(), ..Default::default() }] };
         assert_eq!(Deck::from_oms(&d.to_oms()).unwrap(), d);
-        assert_eq!(Deck::from_markdown("# A\n- x\n"), Deck { slides: vec![Slide { title: "A".into(), bullets: vec!["x".into()], ..Default::default() }], theme: Theme::Office, numbers: false, footer: String::new(), date: false }); // v1 files still load
+        assert_eq!(Deck::from_markdown("# A\n- x\n"), Deck { slides: vec![Slide { title: "A".into(), bullets: vec!["x".into()], ..Default::default() }], theme: Theme::Office, numbers: false, footer: String::new(), date: false, four_three: false }); // v1 files still load
         let o = Deck::from_outline(&[(1, "A".into()), (2, "a1".into()), (1, "B".into())]); assert_eq!((o.slides.len(), o.slides[0].bullets.clone()), (2, vec!["a1".to_string()]));
     }
     #[test] fn pictures_and_stacking() {

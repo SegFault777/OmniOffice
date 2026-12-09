@@ -24,12 +24,14 @@ const AUTOCORRECT: &[(&str, &str)] = &[("(c)", "©"), ("(r)", "®"), ("(tm)", "�
     ("teh", "the"), ("adn", "and"), ("taht", "that"), ("recieve", "receive"), ("dont", "don't"), ("cant", "can't"), ("i", "I")];
 
 pub struct Editor {
+    /// Result of the last command worth telling the user ("12 spaces removed"); the UI shows and clears it.
+    pub msg: String,
     pub painter: Option<Painter>, pub autocorrect_on: bool, pub completion_on: bool,
     pub doc: Doc, pub cur: Pos, pub anchor: Option<Pos>, pub pend: Option<Run>,
     undo: Vec<(Doc, Pos)>, redo: Vec<(Doc, Pos)>, typing: bool, pub dirty: bool,
 }
 impl Editor {
-    pub fn new(doc: Doc) -> Self { Editor { painter: None, autocorrect_on: true, completion_on: true, doc, cur: (0, 0), anchor: None, pend: None, undo: vec![], redo: vec![], typing: false, dirty: false } }
+    pub fn new(doc: Doc) -> Self { Editor { msg: String::new(), painter: None, autocorrect_on: true, completion_on: true, doc, cur: (0, 0), anchor: None, pend: None, undo: vec![], redo: vec![], typing: false, dirty: false } }
     fn snap(&mut self, coalesce: bool) {
         if !(coalesce && self.typing) {
             self.undo.push((self.doc.clone(), self.cur));
@@ -412,6 +414,27 @@ impl Editor {
 impl Editor {
     /// Superscript (`1`) or subscript (`2`) for the selection or the next typed text; applying the same one again turns it off.
     pub fn toggle_script(&mut self, which: u8) { let cur = self.fmt_at(self.cur).script; self.with_run(|r| r.script = if cur == which { 0 } else { which }); }
+    // ---------- build 202650a: left margin, letter case, clean up, sort ----------
+    /// Move the left margin of the selected paragraphs by `delta` points (0..=720).
+    pub fn change_left(&mut self, delta: i16) { self.snap(false); let (a, b) = self.para_span(); for p in &mut self.doc.paras[a..=b] { p.left = (p.left as i32 + delta as i32).clamp(0, 720) as u16; } }
+    /// Tidy the selected paragraphs (the whole document when nothing is selected): collapse repeated spaces, remove trailing spaces and
+    /// merge runs of empty paragraphs into one. Returns (spaces removed, empty paragraphs removed).
+    pub fn cleanup(&mut self) -> (usize, usize) {
+        let (a, b) = if self.range().is_some() { self.para_span() } else { (0, self.doc.paras.len() - 1) }; self.snap(false); let (mut sp, mut empty) = (0, 0);
+        for p in &mut self.doc.paras[a..=b] { if p.table || p.image.is_some() { continue; }
+            let mut prev_space = false; for r in &mut p.runs { let mut o = String::new(); for c in r.text.chars() { if c == ' ' && prev_space { sp += 1; continue; } prev_space = c == ' '; o.push(c); } r.text = o; }
+            while let Some(r) = p.runs.last_mut() { let t = r.text.trim_end_matches(' ').to_string(); sp += r.text.len() - t.len(); r.text = t; if r.text.is_empty() { p.runs.pop(); } else { break; } } p.normalize(); }
+        let mut i = a.max(1); let mut end = b; while i <= end && i < self.doc.paras.len() { let blank = |p: &Para| p.is_empty() && !p.table && p.image.is_none() && !p.page_break; if blank(&self.doc.paras[i]) && blank(&self.doc.paras[i - 1]) { self.doc.paras.remove(i); empty += 1; end = end.saturating_sub(1); } else { i += 1; } }
+        self.cur.0 = self.cur.0.min(self.doc.paras.len() - 1); self.cur.1 = self.cur.1.min(self.doc.paras[self.cur.0].len()); self.anchor = None;
+        self.msg = format!("{sp} spaces and {empty} empty paragraphs removed"); (sp, empty)
+    }
+    /// Sort the selected text paragraphs alphabetically (numbers inside the text compare as numbers). Returns how many paragraphs were sorted (0 = nothing to do).
+    pub fn sort_paragraphs(&mut self, descending: bool) -> usize {
+        let Some((a, b)) = self.range().map(|(x, y)| (x.0, y.0)).filter(|(x, y)| y > x) else { self.msg = "Select two or more paragraphs to sort".into(); return 0 };
+        if self.doc.paras[a..=b].iter().any(|p| p.table || p.image.is_some()) { self.msg = "Sorting does not work on a selection with tables or pictures".into(); return 0; }
+        self.snap(false); let mut v: Vec<Para> = self.doc.paras[a..=b].to_vec(); v.sort_by(|x, y| { let o = natural_cmp(x.text().trim(), y.text().trim()); if descending { o.reverse() } else { o } });
+        self.doc.paras.splice(a..=b, v); self.cur = (a, 0); self.anchor = None; self.msg = format!("{} paragraphs sorted", b - a + 1); b - a + 1
+    }
     /// Marker colour behind the text (None removes it).
     pub fn set_highlight(&mut self, c: Option<u32>) { self.with_run(|r| r.highlight = c); }
     /// Font family of the selection or of the next typed text (None = default font).
@@ -422,4 +445,12 @@ impl Editor {
     /// Start the current paragraph on a new page / take that back.
     pub fn toggle_page_break(&mut self) { self.snap(false); let (a, b) = self.para_span(); let on = !self.doc.paras[a].page_break; for p in &mut self.doc.paras[a..=b] { p.page_break = on; } }
     pub fn set_props(&mut self, props: Props) { if props != self.doc.props { self.snap(false); self.doc.props = props; } }
+}
+
+/// Natural order: "item2" < "item10", case-insensitive.
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let chunks = |s: &str| -> Vec<(bool, String)> { let mut v: Vec<(bool, String)> = vec![]; for c in s.chars() { let d = c.is_ascii_digit(); match v.last_mut() { Some((k, t)) if *k == d => t.push(c), _ => v.push((d, c.to_string())) } } v };
+    let (x, y) = (chunks(a), chunks(b));
+    for (p, q) in x.iter().zip(&y) { let o = if p.0 && q.0 { p.1.trim_start_matches('0').len().cmp(&q.1.trim_start_matches('0').len()).then_with(|| p.1.trim_start_matches('0').cmp(q.1.trim_start_matches('0'))) } else { p.1.to_lowercase().cmp(&q.1.to_lowercase()) }; if o != std::cmp::Ordering::Equal { return o; } }
+    x.len().cmp(&y.len())
 }

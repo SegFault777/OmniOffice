@@ -23,8 +23,8 @@ pub fn write(book: &Workbook) -> Vec<u8> {
             let cref = format!("{}{}", col_name(c), r + 1); let raw = sh.raw(r, c);
             let cell = if raw.is_empty() { format!("<c r=\"{cref}\"{s}/>") }
                 else if let Some(fm) = raw.strip_prefix('=') { match sh.eval(r, c) {
-                    Value::Num(n) => format!("<c r=\"{cref}\"{s}><f>{}</f><v>{n}</v></c>", esc(fm)), Value::Text(t) => format!("<c r=\"{cref}\"{s} t=\"str\"><f>{}</f><v>{}</v></c>", esc(fm), esc(&t)),
-                    Value::Err(e) => format!("<c r=\"{cref}\"{s} t=\"e\"><f>{}</f><v>{e}</v></c>", esc(fm)) } }
+                    Value::Num(n) => format!("<c r=\"{cref}\"{s}><f>{}</f><v>{n}</v></c>", esc(&xlfn(fm))), Value::Text(t) => format!("<c r=\"{cref}\"{s} t=\"str\"><f>{}</f><v>{}</v></c>", esc(&xlfn(fm)), esc(&t)),
+                    Value::Err(e) => format!("<c r=\"{cref}\"{s} t=\"e\"><f>{}</f><v>{e}</v></c>", esc(&xlfn(fm))) } }
                 else if raw.trim().parse::<f64>().is_ok() { format!("<c r=\"{cref}\"{s}><v>{}</v></c>", raw.trim()) }
                 else { let i = *sst_ix.entry(raw.to_string()).or_insert_with(|| { sst.push(raw.to_string()); sst.len() - 1 }); format!("<c r=\"{cref}\"{s} t=\"s\"><v>{i}</v></c>") };
             rows.entry(r).or_default().push_str(&cell);
@@ -36,7 +36,7 @@ pub fn write(book: &Workbook) -> Vec<u8> {
         let widths: Vec<(&u32, &f32)> = sh.col_widths().collect();
         if !widths.is_empty() { x.push_str("<cols>"); for (c, w) in widths { x.push_str(&format!("<col min=\"{0}\" max=\"{0}\" width=\"{1:.2}\" customWidth=\"1\"/>", c + 1, ((w - 5.) / 7.).max(1.))); } x.push_str("</cols>"); }
         x.push_str("<sheetData>"); for (r, cells) in rows { x.push_str(&format!("<row r=\"{}\"{}>{}</row>", r + 1, if sh.hidden.contains(&r) { " hidden=\"1\"" } else { "" }, cells)); }
-        x.push_str("</sheetData>"); if !sh.merges().is_empty() { x.push_str(&format!("<mergeCells count=\"{}\">", sh.merges().len())); for m in sh.merges() { x.push_str(&format!("<mergeCell ref=\"{}{}:{}{}\"/>", col_name(m.1), m.0 + 1, col_name(m.3), m.2 + 1)); } x.push_str("</mergeCells>"); } x.push_str("</worksheet>"); sheets_xml.push(x);
+        x.push_str("</sheetData>"); x.push_str(&auto_filter_xml(sh)); if !sh.merges().is_empty() { x.push_str(&format!("<mergeCells count=\"{}\">", sh.merges().len())); for m in sh.merges() { x.push_str(&format!("<mergeCell ref=\"{}{}:{}{}\"/>", col_name(m.1), m.0 + 1, col_name(m.3), m.2 + 1)); } x.push_str("</mergeCells>"); } x.push_str(&validations_xml(sh)); x.push_str("</worksheet>"); sheets_xml.push(x);
     }
     let mut st = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><numFmts count=\"2\"><numFmt numFmtId=\"164\" formatCode=\"&quot;$&quot;#,##0.00\"/><numFmt numFmtId=\"166\" formatCode=\"&quot;â©&quot;#,##0\"/></numFmts>");
     st.push_str(&format!("<fonts count=\"{}\">", fonts.len())); for (b, c) in &fonts { st.push_str(&format!("<font>{}<sz val=\"11\"/>{}<name val=\"Calibri\"/></font>", if *b { "<b/>" } else { "" }, c.map_or(String::new(), |c| format!("<color rgb=\"FF{c:06X}\"/>")))); } st.push_str("</fonts>");
@@ -56,7 +56,7 @@ pub fn write(book: &Workbook) -> Vec<u8> {
         wb.push_str(&format!("<sheet name=\"{}\" sheetId=\"{}\" r:id=\"rId{}\"/>", esc(if safe.is_empty() { "Sheet" } else { &safe }), i + 1, i + 1));
         rels.push_str(&format!("<Relationship Id=\"rId{0}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet{0}.xml\"/>", i + 1));
     }
-    let n = book.sheets.len(); ct.push_str("</Types>"); wb.push_str("</sheets></workbook>");
+    let n = book.sheets.len(); ct.push_str("</Types>"); wb.push_str("</sheets>"); wb.push_str(&defined_names_xml(book)); wb.push_str("</workbook>");
     rels.push_str(&format!("<Relationship Id=\"rId{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/><Relationship Id=\"rId{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/></Relationships>", n + 1, n + 2));
     let ss = format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"{0}\" uniqueCount=\"{0}\">{1}</sst>", sst.len(), sst.iter().map(|s| format!("<si><t xml:space=\"preserve\">{}</t></si>", esc(s))).collect::<String>());
     let mut z = zipio::Writer::new();
@@ -134,7 +134,8 @@ pub fn read(d: &[u8]) -> Result<Workbook, String> {
     for ev in xml::parse(&wb) { if let Ev::Start(n, a) = ev { if n == "sheet" {
         let (name, id) = (attr(&a, "name").unwrap_or("Sheet").to_string(), attr(&a, "id").unwrap_or(""));
         if let Some(t) = rels.get(id) { let path = if let Some(p) = t.strip_prefix('/') { p.to_string() } else { format!("xl/{t}") };
-            if let Some(x) = rd(&path) { sheets.push((name, parse_sheet(&x, &sst, &xfs))); } } } } }
+            if let Some(x) = rd(&path) { let mut sh = parse_sheet(&x, &sst, &xfs); parse_extras(&x, &mut sh); sheets.push((name, sh)); } } } } }
+    read_defined_names(&wb, &mut sheets);
     if sheets.is_empty() { return Err("XLSX: no readable worksheets".into()); } Ok(Workbook { sheets })
 }
 #[cfg(test)]
@@ -164,3 +165,92 @@ mod tests { use super::*;
         assert_eq!(s.eval(2, 1), Value::Num(7.)); assert!(read(b"nope").is_err());
     }
 }
+
+/// Excel stores functions added after 2007 with the prefix `_xlfn.` in the file (the reader strips it); without it Excel shows #NAME?.
+fn xlfn(f: &str) -> String {
+    const FUTURE: &[&str] = &["CONCAT", "IFS", "TEXTJOIN", "DAYS", "IFNA", "SWITCH", "MAXIFS", "MINIFS", "XLOOKUP"];
+    let cs: Vec<char> = f.chars().collect(); let (mut o, mut i, mut q) = (String::new(), 0, false);
+    while i < cs.len() {
+        if cs[i] == '"' { q = !q; }
+        if !q && (cs[i].is_ascii_alphabetic()) && (i == 0 || !(cs[i - 1].is_ascii_alphanumeric() || cs[i - 1] == '.' || cs[i - 1] == '_' || cs[i - 1] == '$')) {
+            let mut j = i; while j < cs.len() && (cs[j].is_ascii_alphanumeric() || cs[j] == '.' || cs[j] == '_') { j += 1; }
+            let w: String = cs[i..j].iter().collect(); if cs.get(j) == Some(&'(') && FUTURE.contains(&w.to_ascii_uppercase().as_str()) { o.push_str("_xlfn."); }
+            o.push_str(&w); i = j; continue; }
+        o.push(cs[i]); i += 1;
+    }
+    o
+}
+#[cfg(test)]
+mod xlfn_tests { use super::xlfn;
+    #[test] fn prefixes_only_future_functions() { assert_eq!(xlfn("=IFS(A1>1,CONCAT(\"IFS(\",B1),SUM(A1))+DAYS(A2,A3)"), "=_xlfn.IFS(A1>1,_xlfn.CONCAT(\"IFS(\",B1),SUM(A1))+_xlfn.DAYS(A2,A3)"); assert_eq!(xlfn("=A1+B2"), "=A1+B2"); }
+}
+
+// ---------- AutoFilter, data validation and defined names (build 202650a) ----------
+fn quote_sheet(n: &str) -> String { format!("'{}'", n.replace('\'', "''")) }
+fn abs_range(r: (u32, u32, u32, u32)) -> String { let a = |r: u32, c: u32| format!("${}${}", col_name(c), r + 1); if r.0 == r.2 && r.1 == r.3 { a(r.0, r.1) } else { format!("{}:{}", a(r.0, r.1), a(r.2, r.3)) } }
+fn rng(r: (u32, u32, u32, u32)) -> String { Sheet::range_text(r) }
+fn parse_rng(t: &str) -> Option<(u32, u32, u32, u32)> { let t = t.rsplit('!').next()?; let (a, b) = t.split_once(':').unwrap_or((t, t)); let (p, q) = (parse_ref(a)?, parse_ref(b)?); Some((p.0.min(q.0), p.1.min(q.1), p.0.max(q.0), p.1.max(q.1))) }
+fn op_name(op: &str) -> &'static str { match op { "<=" => "lessThanOrEqual", ">=" => "greaterThanOrEqual", "<>" => "notEqual", "<" => "lessThan", ">" => "greaterThan", _ => "equal" } }
+fn op_sign(op: &str) -> &'static str { match op { "lessThanOrEqual" => "<=", "greaterThanOrEqual" => ">=", "notEqual" => "<>", "lessThan" => "<", "greaterThan" => ">", _ => "=" } }
+
+fn auto_filter_xml(sh: &Sheet) -> String {
+    let Some(f) = &sh.filter else { return String::new() }; let mut o = format!("<autoFilter ref=\"{}\">", rng(f.range));
+    for (col, crit) in &f.crit { let t = crit.trim(); let op = ["<=", ">=", "<>", "<", ">", "="].iter().find(|o| t.starts_with(**o)).copied().unwrap_or("="); let val = t.strip_prefix(op).unwrap_or(t).trim();
+        o.push_str(&format!("<filterColumn colId=\"{}\"><customFilters><customFilter operator=\"{}\" val=\"{}\"/></customFilters></filterColumn>", col - f.range.1, op_name(op), esc(val))); }
+    o + "</autoFilter>"
+}
+fn validations_xml(sh: &Sheet) -> String {
+    if sh.validations.is_empty() { return String::new() } use crate::data::VKind;
+    let mut o = format!("<dataValidations count=\"{}\">", sh.validations.len());
+    for v in &sh.validations { let ty = match v.kind { VKind::List => "list", VKind::Whole => "whole", VKind::Decimal => "decimal", VKind::TextLen => "textLength" };
+        let (op, f1, f2) = match v.kind { VKind::List => (String::new(), format!("\"{}\"", v.p1), String::new()),
+            _ => match (v.p1.is_empty(), v.p2.is_empty()) { (false, false) => (String::new(), v.p1.clone(), format!("<formula2>{}</formula2>", esc(&v.p2))), (false, true) => (" operator=\"greaterThanOrEqual\"".into(), v.p1.clone(), String::new()), (true, false) => (" operator=\"lessThanOrEqual\"".into(), v.p2.clone(), String::new()), _ => (String::new(), "0".into(), "<formula2>0</formula2>".into()) } };
+        o.push_str(&format!("<dataValidation type=\"{ty}\"{op} allowBlank=\"1\" showErrorMessage=\"1\" sqref=\"{}\"><formula1>{}</formula1>{f2}</dataValidation>", rng(v.range), esc(&f1))); }
+    o + "</dataValidations>"
+}
+fn defined_names_xml(book: &Workbook) -> String {
+    let mut o = String::new();
+    for (i, (name, sh)) in book.sheets.iter().enumerate() { for (n, r) in &sh.names { o.push_str(&format!("<definedName name=\"{}\" localSheetId=\"{i}\">{}!{}</definedName>", esc(n), esc(&quote_sheet(name)), abs_range(*r))); } }
+    if o.is_empty() { o } else { format!("<definedNames>{o}</definedNames>") }
+}
+/// Second pass over a worksheet: AutoFilter criteria and data validations (formulas are plain text in `formula1` / `formula2`).
+fn parse_extras(x: &str, s: &mut Sheet) {
+    use crate::data::{VKind, Validation};
+    let (mut cur_col, mut vd): (Option<u32>, Option<(Validation, String)>) = (None, None); let mut sink = 0u8; let mut filter_range = None; let mut crits: Vec<(u32, String)> = vec![];
+    for ev in xml::parse(x) { match ev {
+        Ev::Start(n, a) => match n.as_str() {
+            "autoFilter" => filter_range = attr(&a, "ref").and_then(parse_rng), "filterColumn" => cur_col = attr(&a, "colId").and_then(|v| v.parse().ok()),
+            "customFilter" => if let Some(c) = cur_col { crits.push((c, format!("{}{}", op_sign(attr(&a, "operator").unwrap_or("equal")), attr(&a, "val").unwrap_or("")))); },
+            "filter" => if let (Some(c), Some(v)) = (cur_col, attr(&a, "val")) { if !crits.iter().any(|k| k.0 == c) { crits.push((c, v.to_string())); } },
+            "dataValidation" => { let kind = match attr(&a, "type") { Some("list") => Some(VKind::List), Some("whole") => Some(VKind::Whole), Some("decimal") => Some(VKind::Decimal), Some("textLength") => Some(VKind::TextLen), _ => None };
+                vd = kind.zip(attr(&a, "sqref").and_then(|r| parse_rng(r.split(' ').next().unwrap_or("")))).map(|(k, r)| (Validation { range: r, kind: k, p1: String::new(), p2: String::new() }, attr(&a, "operator").unwrap_or("between").to_string())); }
+            "formula1" => sink = 1, "formula2" => sink = 2, _ => {} },
+        Ev::Text(t) => if let Some((v, _)) = vd.as_mut() { match sink { 1 => v.p1.push_str(t.trim()), 2 => v.p2.push_str(t.trim()), _ => {} } },
+        Ev::End(n) => match n.as_str() { "formula1" | "formula2" => sink = 0, "filterColumn" => cur_col = None,
+            "dataValidation" => if let Some((mut v, op)) = vd.take() { if v.kind == VKind::List { v.p1 = v.p1.trim_matches('"').to_string(); } else if op == "lessThanOrEqual" { v.p2 = std::mem::take(&mut v.p1); } else if op == "greaterThanOrEqual" { v.p2.clear(); }
+                s.validations.push(v); }, _ => {} } } }
+    if let Some(r) = filter_range { if s.set_filter(r).is_ok() { for (c, k) in crits { let _ = s.set_filter_criterion(c + r.1, &k); } } }
+}
+fn read_defined_names(wb: &str, sheets: &mut [(String, Sheet)]) {
+    let mut cur: Option<(String, Option<usize>)> = None;
+    for ev in xml::parse(wb) { match ev {
+        Ev::Start(n, a) if n == "definedName" => cur = attr(&a, "name").map(|v| (v.to_string(), attr(&a, "localSheetId").and_then(|x| x.parse().ok()))),
+        Ev::Text(t) => if let Some((name, local)) = cur.take() { if let Some(r) = parse_rng(t.trim()) {
+            let sheet_name = t.trim().rsplit_once('!').map(|(s, _)| s.trim_matches('\'').replace("''", "'")); let idx = local.or_else(|| sheet_name.and_then(|n| sheets.iter().position(|s| s.0 == n))).unwrap_or(0);
+            if let Some(sh) = sheets.get_mut(idx) { let _ = sh.1.define_name(&name, r); } } },
+        Ev::End(n) if n == "definedName" => cur = None, _ => {} } }
+}
+#[cfg(test)]
+mod data_tests { use super::*; use crate::data::VKind;
+    #[test] fn names_filters_and_validations_round_trip() {
+        let mut a = Sheet::default(); for (r, row) in [["name", "qty"], ["pen", "3"], ["ink", "8"], ["pad", "12"]].iter().enumerate() { for (c, v) in row.iter().enumerate() { a.set(r as u32, c as u32, v); } }
+        a.define_name("Qty", (1, 1, 3, 1)).unwrap(); a.add_validation((1, 1, 3, 1), VKind::Whole, "1", "100"); a.add_validation((1, 0, 3, 0), VKind::List, "pen,ink,pad", ""); a.add_validation((0, 3, 5, 3), VKind::Decimal, "", "2.5"); a.add_validation((0, 4, 5, 4), VKind::TextLen, "2", "");
+        a.set_filter((0, 0, 3, 1)).unwrap(); a.set_filter_criterion(1, ">5").unwrap(); a.set_filter_criterion(0, "ink").unwrap();
+        let mut b = Sheet::default(); b.set(0, 0, "x"); b.define_name("Local_B", (0, 0, 0, 0)).unwrap();
+        let back = read(&write(&Workbook { sheets: vec![("Data & 'more'".into(), a.clone()), ("B".into(), b)] })).unwrap(); let (x, y) = (&back.sheets[0].1, &back.sheets[1].1);
+        assert_eq!(x.names, a.names); assert_eq!(y.names.keys().collect::<Vec<_>>(), vec!["LOCAL_B"]); assert_eq!(x.validations.len(), 4);
+        for v in &a.validations { assert!(x.validations.iter().any(|w| w == v), "{v:?} lost: {:?}", x.validations); }
+        let f = x.filter.as_ref().expect("filter"); assert_eq!(f.range, (0, 0, 3, 1)); assert_eq!(f.crit.get(&1).map(String::as_str), Some(">5")); assert_eq!(f.crit.get(&0).map(String::as_str), Some("=ink")); assert_eq!(x.hidden, a.hidden);
+        assert_eq!(x.eval_sum_named(), 23.); }
+}
+impl Sheet { #[cfg(test)] fn eval_sum_named(&self) -> f64 { let mut s = self.clone(); s.set(9, 9, "=SUM(Qty)"); if let Value::Num(n) = s.eval(9, 9) { n } else { -1. } } }

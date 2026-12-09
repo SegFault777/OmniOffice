@@ -19,6 +19,6 @@ for k, v in {"bold": "<w:b/>", "italic": "<w:i/>", "underline": "w:u w:val", "st
              "subscript": 'w:val="subscript"', "highlight": "w:highlight", "font": "Times New Roman", "justify": 'w:jc w:val="both"', "korean": "한글", "A4 width": 'w:w="11906"'}.items():
     check("LibreOffice sees " + k, v in d)
 check("header text", any("Header text" in z.read(n).decode() for n in z.namelist() if n.startswith("word/header")))
-check("footer page field", any("PAGE" in z.read(n).decode() for n in z.namelist() if n.startswith("word/footer")))
+check("footer page and page count fields", any("PAGE" in z.read(n).decode() and "NUMPAGES" in z.read(n).decode() for n in z.namelist() if n.startswith("word/footer")))
 check("title property", "Sample title" in z.read("docProps/core.xml").decode())
 shutil.rmtree(out); sys.exit(0 if ok else 1)

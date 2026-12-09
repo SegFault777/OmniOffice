@@ -90,6 +90,7 @@ pub fn read(d: &[u8]) -> Result<Doc, String> {
             "shd" if in_rpr => if let Some(f) = attr(&a, "fill").filter(|f| *f != "auto").and_then(|f| u32::from_str_radix(f, 16).ok()) { r.highlight = Some(f); },
             "rFonts" if in_rpr => r.font = attr(&a, "ascii").or_else(|| attr(&a, "hAnsi")).or_else(|| attr(&a, "eastAsia")).map(String::from).filter(|f| !f.is_empty()),
             "spacing" if in_rpr => if let Some(v) = attr(&a, "val").and_then(|v| v.parse::<i32>().ok()) { r.spacing = Some((v / 10).clamp(-10, 40) as i8).filter(|x| *x != 0); },
+                "ind" if in_ppr => if let Some(p) = stack.last_mut() { let tw = |k: &str| attr(&a, k).and_then(|v| v.parse::<i32>().ok()); p.left = tw("left").or_else(|| tw("start")).unwrap_or(0).clamp(0, 20000) as u16 / 20; p.first = (tw("firstLine").unwrap_or(0) - tw("hanging").unwrap_or(0)).clamp(-20000, 20000) as i16 / 20; },
                 "pageBreakBefore" if in_ppr => if let Some(p) = stack.last_mut() { p.page_break = true; },
             "spacing" if in_ppr && (attr(&a, "before").is_some() || attr(&a, "after").is_some()) => { if let Some(p) = stack.last_mut() { p.before = attr(&a, "before").and_then(|v| v.parse::<u32>().ok()).map(|v| (v / 20).min(600) as u16).filter(|v| *v > 0); p.after = attr(&a, "after").and_then(|v| v.parse::<u32>().ok()).map(|v| (v / 20).min(600) as u16).filter(|v| *v > 0); }
                 if let (Some(l), true) = (attr(&a, "line").and_then(|v| v.parse::<u32>().ok()), attr(&a, "lineRule").map_or(true, |r| r == "auto")) { if let Some(p) = stack.last_mut() { p.spacing = Some((l * 100 / 240).clamp(50, 500) as u16); } } }
@@ -163,11 +164,11 @@ fn part_text(x: &str) -> String {
         Ev::Start(n, a) => match n.as_str() {
             "p" => { if paras > 0 && !out.is_empty() && !out.ends_with(' ') { out.push(' '); } paras += 1; }
             "t" => in_t = true, "instrText" => in_instr = true,
-            "fldSimple" => if attr(&a, "instr").map_or(false, |i| i.to_uppercase().contains("PAGE")) { out.push_str("{page}"); simple = true; },
+            "fldSimple" => if let Some(i) = attr(&a, "instr").map(|i| i.to_uppercase()).filter(|i| i.contains("PAGE")) { out.push_str(if i.contains("NUMPAGES") { "{pages}" } else { "{page}" }); simple = true; },
             "fldChar" => match attr(&a, "fldCharType") { Some("separate") => result = true, Some("end") => result = false, _ => {} },
             _ => {} },
         Ev::End(n) => match n.as_str() { "t" => in_t = false, "instrText" => in_instr = false, "fldSimple" => simple = false, _ => {} },
-        Ev::Text(t) => { if in_instr { if t.to_uppercase().contains("PAGE") { out.push_str("{page}"); } } else if in_t && !result && !simple { out.push_str(&t); } }
+        Ev::Text(t) => { if in_instr { { let u = t.to_uppercase(); if u.contains("NUMPAGES") { out.push_str("{pages}"); } else if u.contains("PAGE") { out.push_str("{page}"); } } } else if in_t && !result && !simple { out.push_str(&t); } }
     } }
     out.trim().to_string()
 }
@@ -217,6 +218,7 @@ pub fn write(d: &Doc) -> Vec<u8> {
         body.push_str(match p.style { Style::Title => "<w:pStyle w:val=\"Title\"/>", Style::H1 => "<w:pStyle w:val=\"Heading1\"/>", Style::H2 => "<w:pStyle w:val=\"Heading2\"/>", Style::H3 => "<w:pStyle w:val=\"Heading3\"/>", Style::Quote => "<w:pStyle w:val=\"Quote\"/>", Style::Code => "<w:pStyle w:val=\"Code\"/>", _ => "" });
         if p.page_break { body.push_str("<w:pageBreakBefore/>"); }
         if p.spacing.is_some() || p.before.is_some() || p.after.is_some() { body.push_str(&format!("<w:spacing{}{}{}/>", p.before.map_or(String::new(), |v| format!(" w:before=\"{}\"", v as u32 * 20)), p.after.map_or(String::new(), |v| format!(" w:after=\"{}\"", v as u32 * 20)), p.spacing.map_or(String::new(), |s| format!(" w:line=\"{}\" w:lineRule=\"auto\"", s as u32 * 240 / 100)))); }
+        if p.left > 0 || p.first != 0 { body.push_str(&format!("<w:ind w:left=\"{}\"{}/>", p.left as u32 * 20, if p.first > 0 { format!(" w:firstLine=\"{}\"", p.first as u32 * 20) } else if p.first < 0 { format!(" w:hanging=\"{}\"", (-(p.first as i32)) as u32 * 20) } else { String::new() })); }
         body.push_str(match p.align { Align::Center => "<w:jc w:val=\"center\"/>", Align::Right => "<w:jc w:val=\"right\"/>", Align::Justify => "<w:jc w:val=\"both\"/>", _ => "" });
         body.push_str("</w:pPr>"); body.push_str(&runs_xml(&p.runs, &mut links)); body.push_str("</w:p>"); i += 1;
     }
@@ -236,7 +238,7 @@ pub fn write(d: &Doc) -> Vec<u8> {
     if has_f { rels.push_str("<Relationship Id=\"rIdFtr\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer\" Target=\"footer1.xml\"/>"); }
     rels.push_str("</Relationships>");
     // header/footer parts: one centred line; {page} becomes a PAGE field
-    let hf = |tag: &str, text: &str| { let mut b = String::new(); for (i, seg) in text.split("{page}").enumerate() { if i > 0 { b.push_str("<w:fldSimple w:instr=\" PAGE \"><w:r><w:t>1</w:t></w:r></w:fldSimple>"); } if !seg.is_empty() { b.push_str(&format!("<w:r><w:t xml:space=\"preserve\">{}</w:t></w:r>", esc(seg))); } }
+    let hf = |tag: &str, text: &str| { let mut b = String::new(); for part in hf_parts(text) { match part { HfPart::Page => b.push_str("<w:fldSimple w:instr=\" PAGE \"><w:r><w:t>1</w:t></w:r></w:fldSimple>"), HfPart::Pages => b.push_str("<w:fldSimple w:instr=\" NUMPAGES \"><w:r><w:t>1</w:t></w:r></w:fldSimple>"), HfPart::Text(seg) => b.push_str(&format!("<w:r><w:t xml:space=\"preserve\">{}</w:t></w:r>", esc(seg))) } }
         format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:{tag} {wns}><w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr>{b}</w:p></w:{tag}>") };
     let ct_extra = format!("{}{}", if has_h { "<Override PartName=\"/word/header1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml\"/>" } else { "" }, if has_f { "<Override PartName=\"/word/footer1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml\"/>" } else { "" });
     let mut z = zipio::Writer::new();

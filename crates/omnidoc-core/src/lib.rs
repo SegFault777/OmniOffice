@@ -4,6 +4,7 @@
 pub mod cmd;
 pub mod docwrite;
 pub mod docx;
+pub mod odt;
 pub mod edit;
 pub mod extra;
 pub mod formats;

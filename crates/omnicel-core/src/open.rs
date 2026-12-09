@@ -35,13 +35,20 @@ pub fn load(ext: &str, d: &[u8]) -> Result<Workbook, String> {
         }
     }
 }
+/// Names, data validation and AutoFilters (build 202650a) are kept in .omc and .xlsx only.
+fn lost_data_tools(wb: &Workbook, ext: &str) -> Vec<String> {
+    let mut w = vec![]; let any = |f: &dyn Fn(&Sheet) -> bool| wb.sheets.iter().any(|s| f(&s.1));
+    if any(&|s| !s.names.is_empty()) { w.push(format!("named ranges are not saved in .{ext}{}", if ext == "csv" { "" } else { " (formulas that use them show #NAME?)" })); }
+    if any(&|s| !s.validations.is_empty()) { w.push(format!("data validation is not saved in .{ext}")); } if any(&|s| s.filter.is_some()) { w.push(format!("the AutoFilter is not saved in .{ext} (hidden rows stay hidden)")); }
+    w
+}
 /// Serialises a workbook for `ext`; the second value lists things that could not be kept.
 pub fn save(ext: &str, wb: &Workbook) -> Result<(Vec<u8>, Vec<String>), String> {
     match ext {
         "xlsx" => Ok((xlsx::write(wb), vec!["charts, conditional formats and cell notes are not kept in .xlsx".into()])),
         "cell" => Ok((xlsx::write(wb), vec!["written with the OpenXML (.xlsx) structure that Hancom Cell 2014+ uses; not tested in Hancom Cell".into()])),
-        "xls" => xls::write(wb), "ods" => ods::write(wb),
-        "csv" => Ok((wb.sheets.first().map_or(String::new(), |s| s.1.to_csv()).into_bytes(), vec!["CSV keeps only the first sheet's values and formulas".into()])),
+        "xls" => xls::write(wb).map(|(b, mut w)| { w.extend(lost_data_tools(wb, "xls")); (b, w) }), "ods" => ods::write(wb).map(|(b, mut w)| { w.extend(lost_data_tools(wb, "ods")); (b, w) }),
+        "csv" => Ok((wb.sheets.first().map_or(String::new(), |s| s.1.to_csv()).into_bytes(), { let mut w = vec!["CSV keeps only the first sheet's values and formulas".to_string()]; w.extend(lost_data_tools(wb, "csv")); w })),
         "omc" => Ok((wb.to_omc(), vec![])),
         "et" => Err("WPS .et cannot be written (proprietary format); save as .xlsx instead".into()),
         _ => Err(format!("cannot save .{ext}")),
@@ -50,6 +57,9 @@ pub fn save(ext: &str, wb: &Workbook) -> Result<(Vec<u8>, Vec<String>), String> 
 #[cfg(test)]
 mod tests { use super::*;
     fn wb() -> Workbook { let mut s = Sheet::default(); s.set(0, 0, "a"); s.set(1, 0, "2"); s.set(2, 0, "=A2*3"); Workbook { sheets: vec![("S".into(), s)] } }
+    #[test] fn data_tools_warnings() { let mut s = Sheet::default(); s.set(0, 0, "1"); s.define_name("N", (0, 0, 0, 0)).unwrap(); s.add_validation((0, 0, 0, 0), crate::data::VKind::Whole, "", ""); s.set_filter((0, 0, 1, 0)).unwrap(); let w = Workbook { sheets: vec![("S".into(), s)] };
+        for ext in ["xls", "ods"] { let (_, warn) = save(ext, &w).unwrap(); assert!(warn.iter().any(|x| x.contains("named ranges")) && warn.iter().any(|x| x.contains("validation")) && warn.iter().any(|x| x.contains("AutoFilter")), "{ext}: {warn:?}"); }
+        assert!(!save("xlsx", &w).unwrap().1.iter().any(|x| x.contains("named")) && save("omc", &w).unwrap().1.is_empty()); }
     #[test] fn extensions_do_not_decide() {
         for ext in ["xlsx", "xls", "ods", "cell"] { let (b, _) = save(ext, &wb()).unwrap(); for open_as in ["xlsx", "xls", "ods", "cell", "et"] { let w = load(open_as, &b).unwrap(); assert_eq!(w.sheets[0].1.display(2, 0), "6", "{ext} opened as {open_as}"); } }
         assert!(load("cell", b"not a workbook").unwrap_err().contains("Hancom")); assert!(load("et", &[0u8; 600]).unwrap_err().contains("WPS"));

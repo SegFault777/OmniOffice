@@ -102,7 +102,8 @@ fn papx(p: &Para) -> Vec<u8> {
     if let Some(v) = p.before { s.h(0xA413, (v as u32 * 20).min(31680) as u16); }
     if let Some(v) = p.after { s.h(0xA414, (v as u32 * 20).min(31680) as u16); }
     if let Some(pct) = p.spacing { let v = (pct as u32 * 240 / 100).clamp(20, 31680) as u16; s.0.push((0x6412, vec![v as u8, (v >> 8) as u8, 1, 0])); } // dyaLine + fMultLinespace
-    if p.style == Style::Quote { s.h(0x840F, 720); }
+    let left = p.left as u32 * 20 + if p.style == Style::Quote { 720 } else { 0 }; if left > 0 { s.h(0x840F, left.min(31680) as u16); }
+    if p.first != 0 { s.h(0x8411, (p.first as i32 * 20) as i16 as u16); } // sprmPDxaLeft1 = first line relative to the left indent
     s.bytes()
 }
 
@@ -172,13 +173,13 @@ fn summary_info(p: &Props) -> Option<Vec<u8>> {
 
 fn clean(t: &str) -> String { t.chars().filter(|c| *c != '\r').map(|c| match c { '\n' => '\u{b}', c if c < ' ' && c != '\t' && c != '\u{b}' => ' ', c => c }).collect() }
 
-/// UTF-16 units of a header/footer text; `{page}` becomes a PAGE field. Returns the units and the field marks (cp of 0x13, 0x14, 0x15) relative to the story.
-fn hf_units(t: &str, fields: &mut Vec<(u32, u32, u32)>, base: u32) -> Vec<u16> {
+/// UTF-16 units of a header/footer text; `{page}` and `{pages}` become PAGE / NUMPAGES fields. Returns the units; the field marks (cp of 0x13, 0x14, 0x15 and the field type) are added to `fields`, relative to the story.
+fn hf_units(t: &str, fields: &mut Vec<(u32, u32, u32, u8)>, base: u32) -> Vec<u16> {
     let mut u: Vec<u16> = vec![];
-    for (i, part) in clean(t).split("{page}").enumerate() {
-        if i > 0 { let b = base + u.len() as u32; u.push(0x13); u.extend(" PAGE ".encode_utf16()); let s = base + u.len() as u32; u.push(0x14); u.push('1' as u16); let e = base + u.len() as u32; u.push(0x15); fields.push((b, s, e)); }
-        u.extend(part.encode_utf16());
-    }
+    for part in hf_parts(&clean(t)) { match part {
+        HfPart::Text(s) => u.extend(s.encode_utf16()),
+        HfPart::Page | HfPart::Pages => { let (name, flt) = if part == HfPart::Page { (" PAGE ", 33u8) } else { (" NUMPAGES ", 26u8) };
+            let b = base + u.len() as u32; u.push(0x13); u.extend(name.encode_utf16()); let s = base + u.len() as u32; u.push(0x14); u.push('1' as u16); let e = base + u.len() as u32; u.push(0x15); fields.push((b, s, e, flt)); } } }
     u.push(13); u
 }
 
@@ -230,7 +231,7 @@ pub fn write_doc(d: &Doc) -> Result<Vec<u8>, String> {
     let st = stsh(&fonts); add(&mut t, 1, st.clone()); add(&mut t, 0, st);
     let mut sed = vec![]; w32(&mut sed, 0); w32(&mut sed, ccp_text); w16(&mut sed, 0xFFFF); w32(&mut sed, sepx_off); w16(&mut sed, 0xFFFF); w32(&mut sed, 0xFFFF_FFFF); add(&mut t, 6, sed);
     if ccp_hdd > 0 { let mut h = vec![]; for c in &hdd_cps { w32(&mut h, *c); } add(&mut t, 11, h);
-        if !fields.is_empty() { let mut f = vec![]; for (b, s, e) in &fields { for c in [b, s, e] { w32(&mut f, *c); } } w32(&mut f, ccp_hdd); for _ in &fields { f.extend([0x13, 33, 0x14, 0xFF, 0x15, 0x80]); } add(&mut t, 17, f); } }
+        if !fields.is_empty() { let mut f = vec![]; for (b, s, e, _) in &fields { for c in [b, s, e] { w32(&mut f, *c); } } w32(&mut f, ccp_hdd); for (_, _, _, flt) in &fields { f.extend([0x13, *flt, 0x14, 0xFF, 0x15, 0x80]); } add(&mut t, 17, f); } }
     let bte = |pages: &[(u32, u32)], last: u32| { let mut b = vec![]; for p in pages { w32(&mut b, p.0); } w32(&mut b, last); for p in pages { w32(&mut b, p.1); } b };
     add(&mut t, 12, bte(&cp_pages, fc_mac as u32)); add(&mut t, 13, bte(&pp_pages, fc_mac as u32));
     add(&mut t, 15, fonts.sttb()); add(&mut t, 31, vec![0u8; 84]);
